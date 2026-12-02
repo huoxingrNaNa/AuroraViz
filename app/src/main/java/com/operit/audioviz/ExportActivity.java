@@ -36,6 +36,12 @@ public class ExportActivity extends Activity {
     private int lengthIndex = 0;   // 0=15s 1=30s 2=60s 3=整首
     private int seconds = 15;
     private Palette palette = Palette.NEON;
+    /**
+     * 本轮导出是否已经给出结论（完成/失败）。
+     * 导出收尾时会 stopAudioSources()→player.stop()，播放线程随后回调 onFinished；
+     * 那个回调会把状态栏文字改成"音频播放结束"，把"已保存 …"或"导出失败 …"覆盖掉。
+     */
+    private volatile boolean exportSettled = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -245,8 +251,12 @@ public class ExportActivity extends Activity {
         }
 
         if (uri != null) {
+            exportSettled = false;
             player.play(this, swMute.isChecked(), () -> {
-                if (!recorder.isRecording()) txtStatus.setText("音频播放结束");
+                // 已经给出"已保存/导出失败"结论时，不要再被"音频播放结束"覆盖
+                if (!exportSettled && !recorder.isRecording()) {
+                    txtStatus.setText("音频播放结束");
+                }
             });
         }
         recorder.start(this, total, new VideoRecorder.Callback() {
@@ -257,6 +267,7 @@ public class ExportActivity extends Activity {
 
             @Override
             public void onDone(String path, long bytes) {
+                exportSettled = true;
                 stopAudioSources();
                 btnStart.setLabel("开始导出");
                 updateStartLabel();
@@ -269,6 +280,7 @@ public class ExportActivity extends Activity {
 
             @Override
             public void onError(String message) {
+                exportSettled = true;
                 stopAudioSources();
                 btnStart.setLabel("开始导出");
                 updateStartLabel();

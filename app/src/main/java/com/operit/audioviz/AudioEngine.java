@@ -50,8 +50,8 @@ public final class AudioEngine {
     private volatile boolean stereoCapture;
     // ---- 临时诊断：每秒输出一次左右声道电平，用于判断"双声道为什么看不出差别" ----
     /** 声道诊断日志开关（默认关，排查双声道问题时才打开，避免一直刷 logcat） */
-    // 日志常开：这是开发者诊断通道，不做成用户可见的开关
-    private volatile boolean stereoLog = true;
+    /** 声道诊断日志：默认关（界面上有开关）；开启后每秒一条，用于排查双声道问题 */
+    private volatile boolean stereoLog = false;
     private long lastStereoLogMs = 0L;
     private double accL = 0, accR = 0, accN = 0;
     /** 采集线程独占的频谱临时缓冲 */
@@ -85,6 +85,11 @@ public final class AudioEngine {
 
     private AudioRecord record;
     private Thread worker;
+    /**
+     * 会话代号：每次 begin() 自增。看门狗线程只在自己那一代仍然是当前代号时才继续跑，
+     * 这样"停止 → 立刻再启动"时旧看门狗会自行退出，不会越积越多。
+     */
+    private volatile int sessionGen = 0;
 
     private AudioEngine() {
         for (int i = 0; i < FFT_SIZE; i++) {
@@ -307,6 +312,7 @@ public final class AudioEngine {
         stereoCapture = false;
         running = true;
         alive = true;
+        sessionGen++;
         worker = new Thread(this::loop, "aurora-audio");
         worker.start();
         return true;
@@ -315,15 +321,22 @@ public final class AudioEngine {
     // ---------------------------------------------------------------- 采集循环
 
     private void loop() {
+        // 会话代号 + 本地 AudioRecord 引用：
+        // 快速 stop→start（切音源）时旧线程可能还卡在 record.read() 里。
+        // 以前它从字段 record 取，重启后字段已指向新实例，于是两个线程同时 read 同一个
+        // AudioRecord，抛异常/丢帧；旧线程结束时还会把新会话的 alive 置 false。
+        final int myGen = sessionGen;
+        final AudioRecord rec = record;
         // 看门狗：无播放时 record.read() 阻塞，analysis 收不到数据，
         // BPM / 音高会残留。每 500ms 检查一次，超时就清空瞬时读数。
         Thread dog = new Thread(() -> {
-            while (running) {
+            while (running && myGen == sessionGen) {
                 try {
                     Thread.sleep(500L);
                 } catch (InterruptedException ie) {
                     return;
                 }
+                if (myGen != sessionGen) return;
                 try {
                     analysis.idle();
                 } catch (Throwable ignored) {
@@ -339,10 +352,10 @@ public final class AudioEngine {
         short[] scratch = ch > 1 ? new short[FFT_SIZE] : null;
         float[] re = new float[FFT_SIZE];
         float[] im = new float[FFT_SIZE];
-        while (running) {
+        while (running && myGen == sessionGen) {
             int n;
             try {
-                n = record.read(buf, 0, buf.length);
+                n = rec.read(buf, 0, buf.length);
             } catch (Exception e) {
                 break;
             }
@@ -386,7 +399,14 @@ public final class AudioEngine {
                 }
             }
         }
-        alive = false;
+        // 只有"当前会话"的线程才有资格收尾：
+        // 旧会话的线程退出时不能把新会话的 alive / running 改掉。
+        if (myGen == sessionGen) {
+            alive = false;
+            // 采集线程因为 read 异常等原因自己退出时，running 必须跟着落下来，
+            // 否则界面一直显示"监听中"、看门狗线程也一直空转。
+            running = false;
+        }
     }
 
     private void analyze(short[] buf, int n, float[] re, float[] im, int sampleRate) {
@@ -669,6 +689,8 @@ public final class AudioEngine {
 
     public synchronized void stop() {
         running = false;
+        // 让本次会话的看门狗立刻失效（即使紧接着又 start，旧线程也不会复活）
+        sessionGen++;
         Thread t = worker;
         worker = null;
         if (t != null && t != Thread.currentThread()) {

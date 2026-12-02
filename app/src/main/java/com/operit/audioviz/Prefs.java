@@ -23,6 +23,8 @@ public final class Prefs {
     private static final String K_C1 = "custom_c1";
     private static final String K_C2 = "custom_c2";
     private static final String K_IDLE = "idle_anim";
+    /** 待机时把绘制压到 30fps（默认开） */
+    private static final String K_IDLE_THROTTLE = "idle_throttle";
     /** 应用内保持屏幕常亮 */
     private static final String K_KEEP_ON = "keep_screen_on";
     /** 全屏预览时是否隐藏系统栏（部分 ROM 在沉浸态会把窗口锁 60Hz，可关掉试试） */
@@ -87,12 +89,28 @@ public final class Prefs {
         sp(c).edit().putInt(K_SOURCE, v).apply();
     }
 
-    /** 悬浮窗尺寸比例 0.55f ~ 1.6f */
+    /** 悬浮窗尺寸比例下限（与界面滑块的 0.55 对齐，留一点余量） */
+    private static final float SIZE_MIN = 0.40f;
+    /** 悬浮窗尺寸比例上限（窗口最宽 660dp ≈ 2.2 倍） */
+    private static final float SIZE_MAX = 2.40f;
+
+    /**
+     * 悬浮窗尺寸比例。
+     *
+     * 读的时候也必须夹一次：历史版本在双指缩放的收手回调里写过
+     * `params.width / dp(300f)`，params.width 为 0 时就把 0 存进了 Prefs，
+     * 之后每次启动窗口都是 0×0——看得见才怪，而且看不见就没法再捏回来。
+     * 这里把脏数据（0/负数/NaN）直接当默认值用，用户一升级就自愈。
+     */
     public static float size(Context c) {
-        return sp(c).getFloat(K_SIZE, 1.0f);
+        float v = sp(c).getFloat(K_SIZE, 1.0f);
+        if (!(v >= SIZE_MIN)) return 1.0f;   // NaN / 0 / 负数
+        return Math.min(v, SIZE_MAX);
     }
 
     public static void setSize(Context c, float v) {
+        if (!(v >= SIZE_MIN)) v = 1.0f;
+        if (v > SIZE_MAX) v = SIZE_MAX;
         sp(c).edit().putFloat(K_SIZE, v).apply();
     }
 
@@ -178,6 +196,14 @@ public final class Prefs {
     }
     public static void setIdleAnim(Context c, boolean v) {
         sp(c).edit().putBoolean(K_IDLE, v).apply();
+    }
+
+    /** 待机（没有音频在跑、只画呼吸动画）时把绘制压到 30fps 省电省热；关掉则跟随档位满帧 */
+    public static boolean idleThrottle(Context c) {
+        return sp(c).getBoolean(K_IDLE_THROTTLE, true);
+    }
+    public static void setIdleThrottle(Context c, boolean v) {
+        sp(c).edit().putBoolean(K_IDLE_THROTTLE, v).apply();
     }
     /** 应用内保持屏幕常亮（全屏预览时无论开关都会临时常亮） */
     public static boolean keepOn(Context c) {

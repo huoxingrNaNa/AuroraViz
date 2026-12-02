@@ -65,6 +65,8 @@ public class MainActivity extends Activity {
     private Switch swHideVideo;
     private TextView analysisText;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    /** 「悬浮窗尺寸」滑块的去抖同步：拖完 60ms 再通知服务，避免每像素刷一次广播 */
+    private final Runnable sizeSync = this::syncOverlay;
     /** 延迟做一次"上岛自检"，等监听服务重连/系统状态落定后再判断 */
     private final Runnable liveCardCheck = this::checkLiveCardDiag;
     /** 自检自己写进提示区的文案：用于「连上之后自动撤销」，不误删别的提示 */
@@ -88,7 +90,9 @@ public class MainActivity extends Activity {
     private Switch swModeLabel;
     private boolean suppressOverlay = false;
     private Switch swIdle;
+    private Switch swIdle30;
     private Switch swDiag;
+    private Switch swStereoLog;
     private GhostButton btnDiagExport;
     private Switch swStereo;
     private android.view.View stereoTitleRow;
@@ -423,6 +427,7 @@ public class MainActivity extends Activity {
         swModeLabel = findViewById(R.id.swModeLabel);
         swIdle = findViewById(R.id.swIdle);
         swDiag = findViewById(R.id.swDiag);
+        swStereoLog = findViewById(R.id.swStereoLog);
         btnDiagExport = findViewById(R.id.btnDiagExport);
         btnDiagExport.setLabel("导出诊断日志");
         btnDiagExport.setOnClickListener(v -> exportDiagLog());
@@ -553,6 +558,8 @@ public class MainActivity extends Activity {
         tabViz.setChecked(true);
         tabViz.setOnClickListener(v -> showPage(0));
         tabAbout.setOnClickListener(v -> showPage(1));
+
+
         TextView aboutVer = findViewById(R.id.vAboutVer);
         if (aboutVer != null) {
             try {
@@ -589,6 +596,12 @@ public class MainActivity extends Activity {
         chipSys.setLabel("系统音频");
         chipMic.setOnClickListener(v -> {
             boolean wasRunning = OverlayService.isRunning();
+            // 已经在用麦克风：再点一次不该又走一遍流程（系统音频会重新弹授权，
+            // 麦克风虽不弹窗但会白白重启一次捕获），直接忽略
+            if (wasRunning && source == Prefs.SOURCE_MIC) {
+                showMessage("当前已在用麦克风");
+                return;
+            }
             source = Prefs.SOURCE_MIC;
             Prefs.setSource(this, source);
             applySelections();
@@ -600,6 +613,12 @@ public class MainActivity extends Activity {
                 return;
             }
             boolean wasRunning = OverlayService.isRunning();
+            // 关键：已经用着系统音频时再点一次，原来会再次 startActivityForResult 请求
+            // MediaProjection，于是又弹出那个"开始录制或投放"的授权框。这里直接拦掉。
+            if (wasRunning && source == Prefs.SOURCE_SYSTEM) {
+                showMessage("当前已在用系统音频");
+                return;
+            }
             source = Prefs.SOURCE_SYSTEM;
             Prefs.setSource(this, source);
             applySelections();
@@ -612,6 +631,17 @@ public class MainActivity extends Activity {
             // 日志常开（对用户不可见，不设开关）；这个开关只管界面那行文字
             applyDiagVisibility();
         });
+
+        // 声道诊断日志：每秒往 logcat / 诊断日志里写一条左右声道电平。
+        // 以前这个开关在布局里有、Java 里没人接，等于摆设；引擎侧的默认值又是"常开"。
+        if (swStereoLog != null) {
+            swStereoLog.setChecked(Prefs.stereoLog(this));
+            AudioEngine.get().setStereoLog(Prefs.stereoLog(this));
+            swStereoLog.setOnCheckedChangeListener((bv, checked) -> {
+                Prefs.setStereoLog(this, checked);
+                AudioEngine.get().setStereoLog(checked);
+            });
+        }
 
         swStereo.setChecked(Prefs.stereoOn(this));
         swStereo.setOnCheckedChangeListener((bv, checked) -> {
@@ -637,6 +667,22 @@ public class MainActivity extends Activity {
                 }
             }
         });
+
+        // ---- 待机限帧 30fps ----
+        swIdle30 = findViewById(R.id.swIdle30);
+        if (swIdle30 != null) {
+            boolean it30 = Prefs.idleThrottle(this);
+            swIdle30.setChecked(it30);
+            preview.setIdleThrottle(it30);
+            if (fsPreview != null) fsPreview.setIdleThrottle(it30);
+            swIdle30.setOnCheckedChangeListener((bv1, checked) -> {
+                Prefs.setIdleThrottle(this, checked);
+                preview.setIdleThrottle(checked);
+                if (fsPreview != null) fsPreview.setIdleThrottle(checked);
+                syncOverlay();
+            });
+        }
+
 
         // ----屏幕常亮 ----
         swKeepOn = findViewById(R.id.swKeepOn);
@@ -736,8 +782,15 @@ public class MainActivity extends Activity {
         seekSize.setOnSeekBarChangeListener(new SimpleSeekListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                // 只有用户拖动才写 Prefs。
+                // 代码里改滑块位置（点“小/中/大”、初始化）是“显示”而不是“输入”，
+                // 之前这里无条件写回，导致点“大”（1.7333）被滑块上限夹成 1.60 覆盖掉。
+                if (!fromUser) return;
                 Prefs.setSize(MainActivity.this, progressToSize(progress));
                 syncSizeChips();
+                // 通知服务改尺寸；拖动时每像素都会触发，这里 60ms 去抖避免刷爆广播
+                uiHandler.removeCallbacks(sizeSync);
+                uiHandler.postDelayed(sizeSync, 60);
             }
         });
 
@@ -1036,8 +1089,8 @@ public class MainActivity extends Activity {
         ColorStateList thumbCl = stateTint(sc1, 0xFF6E7484);
         ColorStateList trackCl = stateTint(withAlpha(sc2, 0.55f), 0xFF3C414E);
         Switch[] sws = new Switch[]{swLiveCard, swHideVideo, swBare, swAutoSens,
-                swFreqAxis, swModeLabel, swOverlay, swIdle, swDiag, swStereo, swKeepOn,
-                swFsBars, swFsLand};
+                swFreqAxis, swModeLabel, swOverlay, swIdle, swIdle30, swDiag, swStereoLog,
+                swStereo, swKeepOn, swFsBars, swFsLand};
         for (Switch swX : sws) {
             if (swX != null) {
                 swX.setThumbTintList(thumbCl);
@@ -1458,6 +1511,7 @@ public class MainActivity extends Activity {
         to.setPeakMode(Prefs.peakGlow(this));
         to.setFreqAxis(Prefs.freqAxis(this));
         to.setIdleAnim(Prefs.idleAnim(this));
+        to.setIdleThrottle(Prefs.idleThrottle(this));
         to.setSmoothTau(Prefs.vizSmoothTau(this));
         to.setRenderHz(Prefs.vizHzValue(Prefs.vizHz(this)));
     }

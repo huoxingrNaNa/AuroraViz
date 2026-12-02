@@ -12,6 +12,7 @@ import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.service.notification.NotificationListenerService;
 import android.util.Log;
@@ -51,22 +52,26 @@ public final class MediaWatcher {
 
     private Context ctx;
     private MediaSessionManager msm;
-    private Handler handler;
+    /** 主线程 Handler：只用来把 UI 回调（TextCard.refresh）投回主线程 */
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** 扫描线程：getActiveSessions / getActiveNotifications / 专辑图解码都在这里做 */
+    private HandlerThread scanThread;
+    private Handler scanHandler;
     /** 通知监听是否已连上系统（由 attach/detach 维护） */
     private volatile boolean connected;
     private boolean polling;
 
-    private String pkg = "";
-    private String label = "";
-    private String song = "";
-    private String artist = "";
-    private int state = PlaybackState.STATE_NONE;
-    private long positionMs;
-    private long durationMs;
-    private Bitmap art;
-    private MediaController controller;
+    private volatile String pkg = "";
+    private volatile String label = "";
+    private volatile String song = "";
+    private volatile String artist = "";
+    private volatile int state = PlaybackState.STATE_NONE;
+    private volatile long positionMs;
+    private volatile long durationMs;
+    private volatile Bitmap art;
+    private volatile MediaController controller;
     private NotificationListenerService nls;
-    private android.graphics.drawable.Icon playingIcon;
+    private volatile android.graphics.drawable.Icon playingIcon;
     /** 上一次成功取到图标的包名，用于判断是否该清掉旧图标 */
     private String lastIconPkg = "";
 
@@ -79,7 +84,8 @@ public final class MediaWatcher {
             } catch (Throwable t) {
                 Log.i(TAG, "mw err " + t);
             }
-            if (handler != null) handler.postDelayed(this, POLL_MS);
+            Handler h = scanHandler;
+            if (h != null) h.postDelayed(this, POLL_MS);
         }
     };
 
@@ -107,7 +113,8 @@ public final class MediaWatcher {
         } catch (Throwable t) {
             Log.i(TAG, "mw appicon fail " + pkg + " " + t);
         }
-        appIconCache.put(pkg, out);
+        // 失败结果不缓存：下次还有机会重试（缓存 null 会让这个包永久用兜底图标）
+        if (out != null) appIconCache.put(pkg, out);
         return out;
     }
 
@@ -154,22 +161,37 @@ public final class MediaWatcher {
             return;
         }
         msm = (MediaSessionManager) o;
-        handler = new Handler(Looper.getMainLooper());
+        // 扫描放到独立线程：getActiveSessions / getActiveNotifications 都是跨进程调用，
+        // 还夹着专辑图解码，放主线程会在通知多的机器上直接掉帧。
+        if (scanThread == null) {
+            scanThread = new HandlerThread("mw-scan");
+            scanThread.start();
+        }
+        scanHandler = new Handler(scanThread.getLooper());
         polling = true;
-        handler.postDelayed(poll, 300L);
+        scanHandler.postDelayed(poll, 300L);
         Log.i(TAG, "mw attach");
+        DiagLog.add("mw attach ok");
     }
 
     public void detach() {
         connected = false;
         polling = false;
-        if (handler != null) {
+        Handler h = scanHandler;
+        if (h != null) {
             try {
-                handler.removeCallbacks(poll);
+                h.removeCallbacks(poll);
             } catch (Throwable ignored) {
             }
         }
-        handler = null;
+        scanHandler = null;
+        if (scanThread != null) {
+            try {
+                scanThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+            scanThread = null;
+        }
         msm = null;
         controller = null;
         // 服务销毁后不再持有它的引用，避免静态单例把已销毁的 Service 留住
@@ -206,11 +228,17 @@ public final class MediaWatcher {
         String comp = c.getPackageName() + "/" + MediaWatcherService.class.getName();
         if (rebindTries > 1 && ShizukuHelper.hasPermission()) {
             Log.i(TAG, "mw force rebind try=" + rebindTries);
+            DiagLog.add("mw force rebind try=" + rebindTries);
             new Thread(() -> {
                 String out = ShizukuHelper.shell(
                         "cmd notification disallow_listener " + comp
                                 + "; sleep 1; cmd notification allow_listener " + comp);
-                Log.i(TAG, "mw force rebind out=" + out.replace('\n', ' '));
+                String oneLine = out == null ? "" : out.replace('\n', ' ').trim();
+                Log.i(TAG, "mw force rebind out=" + oneLine);
+                // 命令返回体也记进诊断日志：卡片显示"未连接"时，用户导出日志就能看出
+                // 是 Shizuku 没权限、还是系统直接拒绝，不用再靠 adb。
+                DiagLog.add("mw rebind out="
+                        + (oneLine.length() > 160 ? oneLine.substring(0, 160) : oneLine));
             }, "mw-rebind").start();
             // 强制重绑本身要 1 秒 + 系统重连要几秒，放宽到 20 秒再试下一轮
             lastRebind = now + 12000L;
@@ -230,6 +258,20 @@ public final class MediaWatcher {
         } catch (Throwable t) {
             Log.i(TAG, "mw rebind fail " + t);
         }
+    }
+
+    /**
+     * 用户手动点「重连媒体信息」时调用。
+     * 直接跳到"强制重绑"档位并立刻执行，不用再等自动重试的两轮。
+     */
+    public void forceReconnect(Context c) {
+        if (c == null) return;
+        Log.i(TAG, "mw manual reconnect");
+        DiagLog.add("mw manual reconnect");
+        if (msm != null) return;        // 已经连上，什么都不用做
+        lastRebind = 0L;
+        if (rebindTries < 2) rebindTries = 2;
+        ensureConnected(c);
     }
 
     public String song() {
@@ -283,7 +325,7 @@ public final class MediaWatcher {
     }
 
     /** 当前正在播放的是否"视频类"应用（短视频/长视频/直播） */
-    private boolean videoSession = false;
+    private volatile boolean videoSession = false;
 
     /**
      * 视频场景的宽限截止时间（elapsedRealtime）。
@@ -305,10 +347,13 @@ public final class MediaWatcher {
         boolean was = isVideoSession();
         videoUntil = android.os.SystemClock.elapsedRealtime() + VIDEO_GRACE_MS;
         if (!was) {
-            try {
-                TextCard.get().refresh();
-            } catch (Throwable ignored) {
-            }
+            // scan() 现在跑在 mw-scan 线程，TextCard 是 UI 操作，必须投回主线程
+            MAIN.post(() -> {
+                try {
+                    TextCard.get().refresh();
+                } catch (Throwable ignored) {
+                }
+            });
         }
     }
 

@@ -46,6 +46,11 @@ public class GlBlitter {
             1f, 0f
     };
 
+    // 顶点/UV 缓冲只跟上面两个常量数组有关，建一次就够：
+    // 之前每帧 draw() 里 new 两个 direct ByteBuffer，录制时等于每秒几百个直接内存对象
+    private static final FloatBuffer POS_BUF = buffer(POS);
+    private static final FloatBuffer UV_BUF = buffer(UV);
+
     private static final String VERT =
             "attribute vec4 aPos;\n" +
                     "attribute vec2 aUV;\n" +
@@ -151,9 +156,9 @@ public class GlBlitter {
         GLES20.glUniform1i(uTex, 0);
 
         GLES20.glEnableVertexAttribArray(aPos);
-        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, buffer(POS));
+        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, POS_BUF);
         GLES20.glEnableVertexAttribArray(aUV);
-        GLES20.glVertexAttribPointer(aUV, 2, GLES20.GL_FLOAT, false, 0, buffer(UV));
+        GLES20.glVertexAttribPointer(aUV, 2, GLES20.GL_FLOAT, false, 0, UV_BUF);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         GLES20.glDisableVertexAttribArray(aPos);
         GLES20.glDisableVertexAttribArray(aUV);

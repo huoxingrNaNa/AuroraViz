@@ -30,6 +30,44 @@ public class VisualizerView extends View {
     private final Path path2 = new Path();
     private final float[] hsv = new float[3];
 
+    // ---- 每帧复用对象：避免 48 根柱子 ×2（渐变+光晕）在 60fps 下每秒产生上千个垃圾 ----
+    private final android.graphics.Matrix shaderM = new android.graphics.Matrix();
+    /** 第 i 根柱的颜色（随调色板变化，变了才重算） */
+    private final int[] barCol = new int[AudioEngine.BANDS];
+    /** 0→1 单位高度的纵向渐变；每帧用 Matrix 缩放到实际柱高 */
+    private final android.graphics.Shader[] barShader = new android.graphics.Shader[AudioEngine.BANDS];
+    /** 同上，但整体压暗一档（双声道叠加模式下用来画后半声道） */
+    private final android.graphics.Shader[] barShaderDim = new android.graphics.Shader[AudioEngine.BANDS];
+    /** 单位半径的峰值光晕，每帧缩放到实际半径 */
+    private final android.graphics.Shader[] glowShader = new android.graphics.Shader[AudioEngine.BANDS];
+    // ---- 第二套：叠加模式（L+R）里"相位偏移"的那个声道 ----
+    // 叠加模式下 R 声道要换色相，而 L 声道不换。如果只用一套缓存，
+    // 两个声道会互相让签名失效，每帧都要重建 48×3 个渐变，缓存等于没有。
+    private final int[] barCol2 = new int[AudioEngine.BANDS];
+    private final android.graphics.Shader[] barShader2 = new android.graphics.Shader[AudioEngine.BANDS];
+    private final android.graphics.Shader[] barShaderDim2 = new android.graphics.Shader[AudioEngine.BANDS];
+    private final android.graphics.Shader[] glowShader2 = new android.graphics.Shader[AudioEngine.BANDS];
+    /** 颜色签名：调色板 / 彩虹 / 双声道模式变化时自增，触发上面两组数组重建 */
+    private int shaderSig = Integer.MIN_VALUE;
+    /** 背景玻璃卡片的两层渐变（只在尺寸或配色变化时重建） */
+    private LinearGradient glassFill, glassStroke;
+    private int glassW = -1, glassH = -1, glassC1, glassC2;
+    /** 粒子云样式的节点坐标（固定 64 点，复用数组） */
+    private float[] nodeX = new float[64], nodeY = new float[64];
+    // ---- 圆盘的扩散光环 ----
+    // 原来只有一圈，半径直接由 beat 驱动：一有新的节拍就从小半径重新开始，
+    // 上一圈还没扩到边缘就被顶掉，看起来就是"动画没做完就出新"。
+    // 改成 3 个独立生命周期的光环，各自扩完再消失，新光环不打断旧的。
+    private static final int RIPPLES = 3;
+    private static final float RIPPLE_SEC = 0.9f;
+    private final float[] rippleAt = {-99f, -99f, -99f};
+    private int rippleNext = 0;
+    /** 上一帧的 beat，用来做上升沿检测（只在真的"起拍"时放新光环） */
+    private float rippleLastBeat = 0f;
+    /** 圆盘圆心光晕：只跟配色有关，缓存成单位半径，每帧按 hubR 缩放 */
+    private RadialGradient hubGrad;
+    private int hubGradC0 = Integer.MIN_VALUE, hubGradC1 = Integer.MIN_VALUE;
+
     // ---------------- 双声道 ----------------
     /** 0=关闭 1=上下分屏 2=左右分屏 3=叠加 */
     private int stereoMode = 0;
@@ -101,6 +139,12 @@ public class VisualizerView extends View {
     private boolean drawBackground = false;
     /** 自驱重绘开关：录制导出时用独立 View 手动逐帧绘制，需关掉自驱 */
     private boolean selfDrive = true;
+    /**
+     * 悬浮窗专用：粒子样式整体减亮。
+     * 应用内预览、全屏、导出都用原亮度，只有悬浮窗打开这个开关——
+     * 浮窗叠在别的应用上，太亮会糊成一片白，观感差别很大。
+     */
+    private boolean dimParticles = false;
     /** 上一帧是否有真实音频在跑（false=待机呼吸动画，会压到 30fps） */
     private boolean lastActive = true;
     private boolean showModeLabel = false;
@@ -114,6 +158,8 @@ public class VisualizerView extends View {
     private int peakMode = 0;
     /** 待机时是否播呼吸动画 */
     private boolean idleAnim = true;
+    /** 待机时是否把绘制压到 30fps（关掉则待机也按档位满帧画） */
+    private boolean idleThrottle = true;
     private final long bornAt = System.nanoTime();
 
     public VisualizerView(Context context) {
@@ -257,6 +303,11 @@ public class VisualizerView extends View {
         selfDrive = enabled;
     }
 
+    /** 悬浮窗专用：粒子样式减亮（预览/全屏/导出保持原亮度） */
+    public void setDimParticles(boolean dim) {
+        dimParticles = dim;
+    }
+
     public void setLabelTopDp(float v) {
         labelTopDp = v;
     }
@@ -284,6 +335,12 @@ public class VisualizerView extends View {
         invalidate();
     }
 
+    /** 待机（没有音频在跑、只画呼吸动画）时把绘制压到 30fps；关掉则跟随档位满帧 */
+    public void setIdleThrottle(boolean enabled) {
+        idleThrottle = enabled;
+        invalidate();
+    }
+
     float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
     }
@@ -297,6 +354,17 @@ public class VisualizerView extends View {
 
     private void drawContent(Canvas canvas) {
         drawCh = 0;
+        // 每帧重置画笔状态：圆盘会改 StrokeCap 为 SQUARE 且不还原，
+        // 切到示波/径向后线端会一直是方的（那两种样式自己不设 cap）。
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.BUTT);
+        strokePaint.setStrokeJoin(Paint.Join.MITER);
+        strokePaint.setShader(null);
+        fillPaint.setStyle(Paint.Style.FILL);
+        fillPaint.setShader(null);
+        fillPaint.setAlpha(255);
+        shaderPaint.setShader(null);
+        shaderPaint.setAlpha(255);
         long peakNow = System.currentTimeMillis();
         peakDtMs = lastPeakAtMs == 0L ? 16f : (peakNow - lastPeakAtMs);
         lastPeakAtMs = peakNow;
@@ -454,7 +522,7 @@ public class VisualizerView extends View {
             // 待机（没有音频在跑、只是呼吸动画）时压到 30fps：
             // 慢速正弦在 30fps 下看不出差别，但少画 3/4 的帧，发热和耗电明显下降
             int effHz = renderHz;
-            if (!lastActive && (effHz <= 0 || effHz > 30)) effHz = 30;
+            if (idleThrottle && !lastActive && (effHz <= 0 || effHz > 30)) effHz = 30;
             if (effHz <= 0) {
                 postInvalidateOnAnimation();
             } else {
@@ -475,18 +543,30 @@ public class VisualizerView extends View {
     // ------------------------------------------------------------ 背景 / 标签 / 纵轴
 
     private void drawGlass(Canvas canvas, int w, int h) {
+        // 背景渐变只跟尺寸和配色有关，缓存起来；颜色变了才重建
+        if (glassFill == null || glassW != w || glassH != h
+                || glassC1 != col1 || glassC2 != col2) {
+            glassW = w;
+            glassH = h;
+            glassC1 = col1;
+            glassC2 = col2;
+            glassFill = new LinearGradient(0, 0, w, h,
+                    0xF0070A12, 0xE6040509, Shader.TileMode.CLAMP);
+            glassStroke = new LinearGradient(0, 0, w, h,
+                    withAlpha(col1, 0.45f), withAlpha(col2, 0.28f), Shader.TileMode.CLAMP);
+        }
         float radius = dp(22);
         rectF.set(0, 0, w, h);
-        fillPaint.setAlpha(255); fillPaint.setShader(new LinearGradient(0, 0, w, h,
-                0xF0070A12, 0xE6040509, Shader.TileMode.CLAMP));
+        fillPaint.setAlpha(255);
+        fillPaint.setShader(glassFill);
         canvas.drawRoundRect(rectF, radius, radius, fillPaint);
         fillPaint.setShader(null);
 
         rectF.set(dp(0.8f), dp(0.8f), w - dp(0.8f), h - dp(0.8f));
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setStrokeWidth(dp(1.1f));
-        strokePaint.setAlpha(255); strokePaint.setShader(new LinearGradient(0, 0, w, h,
-                withAlpha(col1, 0.45f), withAlpha(col2, 0.28f), Shader.TileMode.CLAMP));
+        strokePaint.setAlpha(255);
+        strokePaint.setShader(glassStroke);
         canvas.drawRoundRect(rectF, radius, radius, strokePaint);
         strokePaint.setShader(null);
         strokePaint.setStyle(Paint.Style.FILL);
@@ -589,6 +669,7 @@ public class VisualizerView extends View {
         if (bw <= 0.3f) return;
         float maxH = bottom - top;
 
+        ensureShaders();
         final long nowMs = System.currentTimeMillis();
         for (int i = 0; i < n; i++) {
             float v = specA[i];
@@ -601,10 +682,9 @@ public class VisualizerView extends View {
             if (!(bh > dp(1f))) bh = dp(1f);
             if (bh > maxH) bh = maxH;
             float x = left + i * (bw + gap);
-            int col = colorAt((float) i / (n - 1));
-
-            shaderPaint.setAlpha(255); shaderPaint.setShader(new LinearGradient(0, bottom - bh, 0, bottom,
-                    col, withAlpha(col, 0.12f), Shader.TileMode.CLAMP));
+            int col = barColorFor(i);   // ensureShaders() 里算好，与当前声道一致
+            shaderPaint.setAlpha(255);
+            shaderPaint.setShader(barShaderFor(i, bh, bottom, false));
             rectF.set(x, bottom - bh, x + bw, bottom);
             float rad = Math.min(bw * 0.45f, dp(2.5f));
             canvas.drawRoundRect(rectF, rad, rad, shaderPaint);
@@ -620,7 +700,7 @@ public class VisualizerView extends View {
             updatePeak(peakVal, peakRel, peakHoldUntil, i, v);
 
             drawPeakMark(canvas, x + bw / 2f, bw, bottom, top, baseH, maxH, beatK,
-                    peakVal[i], bh, col);
+                    peakVal[i], bh, col, i);
         }
         shaderPaint.setShader(null);
         if (freqAxis) drawFreqAxis(canvas, left, right, bottom, boxBottom, bw, gap);
@@ -757,6 +837,7 @@ public class VisualizerView extends View {
         final float baseH = dp(1.6f);
         int savedCh = drawCh;
         drawCh = stereoMode == 3 ? ch : 0;
+        ensureShaders();
         for (int i = 0; i < n; i++) {
             float v = data[i];
             if (!(v > 0f)) v = 0f;
@@ -765,11 +846,16 @@ public class VisualizerView extends View {
             if (!(bh > dp(1f))) bh = dp(1f);
             if (bh > maxH) bh = maxH;
             float x = left + i * (bw + gap);
-            int col = colorAt((float) i / (n - 1));
-            if (alphaMul < 1f) col = withAlpha(col, alphaMul);
+            boolean dim = alphaMul < 1f;
+            int col = dim ? withAlpha(barColorFor(i), alphaMul) : barColorFor(i);
             shaderPaint.setAlpha(255);
-            shaderPaint.setShader(new LinearGradient(0, bottom - bh, 0, bottom,
-                    col, withAlpha(col, 0.12f), Shader.TileMode.CLAMP));
+            if (dim && Math.abs(alphaMul - 0.55f) > 0.001f) {
+                // 非常规透明度（理论上不会走到）：退回一次性渐变，保证颜色正确
+                shaderPaint.setShader(new LinearGradient(0, bottom - bh, 0, bottom,
+                        col, withAlpha(col, 0.12f), Shader.TileMode.CLAMP));
+            } else {
+                shaderPaint.setShader(barShaderFor(i, bh, bottom, dim));
+            }
             rectF.set(x, bottom - bh, x + bw, bottom);
             float rad = Math.min(bw * 0.45f, dp(2.5f));
             canvas.drawRoundRect(rectF, rad, rad, shaderPaint);
@@ -781,7 +867,7 @@ public class VisualizerView extends View {
                 } else {
                     updatePeak(pvArr, relArr, phArr, i, v);
                     drawPeakMark(canvas, x + bw / 2f, bw, bottom, top, baseH, maxH, beatK,
-                            pvArr[i], bh, col);
+                            pvArr[i], bh, col, i);
                 }
             }
         }
@@ -905,7 +991,7 @@ public class VisualizerView extends View {
     /** 峰值标记：与柱同宽的短线，或带光晕的发光点（原始观感） */
     private void drawPeakMark(Canvas canvas, float cx, float bw, float bottom, float top,
                               float baseH, float maxH, float beatK, float pvRaw, float bh,
-                              int col) {
+                              int col, int idx) {
         if (peakMode == 2) return;
         float pv = pvRaw;
         if (!(pv > 0.02f)) return;
@@ -928,8 +1014,7 @@ public class VisualizerView extends View {
             // 发光粒子：光晕不超过柱宽太多
             float gr = Math.min(dp(4.6f), Math.max(dp(2.6f), bw * 0.85f));
             fillPaint.setAlpha(255);
-            fillPaint.setShader(new RadialGradient(cx, py, gr,
-                    withAlpha(col, 0.45f), withAlpha(col, 0f), Shader.TileMode.CLAMP));
+            fillPaint.setShader(glowShaderFor(idx, cx, py, gr));
             canvas.drawCircle(cx, py, gr, fillPaint);
             fillPaint.setShader(null);
             fillPaint.setColor(withAlpha(mixWhite(col, 0.75f), 0.95f));
@@ -979,8 +1064,9 @@ public class VisualizerView extends View {
 
         float rot = tSec * 0.06f;
         for (int i = 0; i < n; i++) {
-            double ang = Math.PI * 2 * i / n - Math.PI / 2 + rot;
-            float v = specAtAng((float) i / n, ang);
+            double base = Math.PI * 2 * i / n - Math.PI / 2;
+            double ang = base + rot;
+            float v = specAtAngStatic((float) i / n, base);
             float cos = (float) Math.cos(ang);
             float sin = (float) Math.sin(ang);
             float r0 = inner;
@@ -1040,8 +1126,9 @@ public class VisualizerView extends View {
             for (int i = 0; i <= n; i++) {
                 int idx = i % n;
                 float p = (float) i / n;
-                double ang = Math.PI * 2 * p - Math.PI / 2 + tSec * 0.12f * dir;
-                float amp = waveAtAng(p, ang) * R * 0.16f * (1f - layer * 0.20f);
+                double base = Math.PI * 2 * p - Math.PI / 2;
+                double ang = base + tSec * 0.12f * dir;
+                float amp = waveAtAngStatic(p, base) * R * 0.16f * (1f - layer * 0.20f);
                 float rr = baseR + amp;
                 float x = cx + (float) Math.cos(ang) * rr;
                 float y = cy + (float) Math.sin(ang) * rr;
@@ -1081,51 +1168,86 @@ public class VisualizerView extends View {
         if (R < dp(18)) R = dp(18);
         final int n = 64;
 
-        float coreR = R * (0.30f + bass * 0.20f + beat * 0.10f);
-        fillPaint.setAlpha(255); fillPaint.setShader(new RadialGradient(cx, cy, Math.max(coreR, dp(1)),
-                withAlpha(col1, 0.30f + beat * 0.16f),
-                withAlpha(col0, 0f), Shader.TileMode.CLAMP));
-        canvas.drawCircle(cx, cy, coreR, fillPaint);
-        fillPaint.setShader(null);
+        // 悬浮窗才减亮：预览/全屏/导出用 dimParticles=false，保持原来的亮度
+        final boolean dim = dimParticles;
+        // 减亮模式下，"每个声道完全一样"的元素只画一遍，避免 L+R 叠成两倍亮度；
+        // 预览保持原样（照旧每趟都画）。
+        final boolean sharedOnce = dim && (stereoMode != 3 || drawCh == 1);
 
-        float[] xs = new float[n];
-        float[] ys = new float[n];
+        final float coreA = dim ? (0.18f + beat * 0.10f) : (0.30f + beat * 0.16f);
+        final float linkA = dim ? (0.08f + beat * 0.10f) : (0.12f + beat * 0.14f);
+        final float haloA = dim ? (0.06f + beat * 0.10f) : (0.12f + beat * 0.18f);
+        final float haloK = dim ? 2.0f : 3.0f;
+        final float dotA = dim ? 0.88f : 0.95f;
+        final float centerA = dim ? (0.40f + beat * 0.25f) : (0.60f + beat * 0.35f);
+
+        float coreR = R * (0.30f + bass * 0.20f + beat * 0.10f);
+        if (!dim || sharedOnce) {
+            fillPaint.setAlpha(255);
+            fillPaint.setShader(new RadialGradient(cx, cy, Math.max(coreR, dp(1)),
+                    withAlpha(col1, coreA),
+                    withAlpha(col0, 0f), Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, coreR, fillPaint);
+            fillPaint.setShader(null);
+        }
+
+        // 复用固定数组，别每帧 new 两个 float[n]
+        if (nodeX.length < n) {
+            nodeX = new float[n];
+            nodeY = new float[n];
+        }
+        final float[] xs = nodeX;
+        final float[] ys = nodeY;
         for (int i = 0; i < n; i++) {
-            double ang = Math.PI * 2 * i / n + tSec * 0.22f;
-            float v = specAtAng((float) i / n, ang);
+            double base0 = Math.PI * 2 * i / n;
+            double ang = base0 + tSec * 0.22f;
+            float v = specAtAngStatic((float) i / n, base0);
             float dist = R * (0.58f + v * 0.38f) + beat * R * 0.08f;
             xs[i] = cx + (float) Math.cos(ang) * dist;
             ys[i] = cy + (float) Math.sin(ang) * dist;
         }
 
-        path.reset();
-        path.moveTo(xs[0], ys[0]);
-        for (int i = 1; i < n; i++) path.lineTo(xs[i], ys[i]);
-        path.close();
-        strokePaint.setStyle(Paint.Style.STROKE);
-        strokePaint.setStrokeWidth(dp(0.7f));
-        strokePaint.setColor(withAlpha(col2, 0.12f + beat * 0.14f));
-        canvas.drawPath(path, strokePaint);
-        strokePaint.setStyle(Paint.Style.FILL);
+        if (!dim || sharedOnce) {
+            path.reset();
+            path.moveTo(xs[0], ys[0]);
+            for (int i = 1; i < n; i++) path.lineTo(xs[i], ys[i]);
+            path.close();
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(dp(0.7f));
+            strokePaint.setColor(withAlpha(col2, linkA));
+            canvas.drawPath(path, strokePaint);
+            strokePaint.setStyle(Paint.Style.FILL);
+        }
 
         for (int i = 0; i < n; i++) {
-            double ang2 = Math.PI * 2 * i / n + tSec * 0.22f;
-            float v = specAtAng((float) i / n, ang2);
+            double base1 = Math.PI * 2 * i / n;
+            float v = specAtAngStatic((float) i / n, base1);
             int col = colorAt((float) i / n);
             float rad = dp(1.3f) + v * dp(4.4f) + beat * dp(1.2f);
-            dotPaint.setColor(withAlpha(col, 0.12f + beat * 0.18f));
-            canvas.drawCircle(xs[i], ys[i], rad * 3.0f, dotPaint);
-            dotPaint.setColor(withAlpha(col, 0.95f));
+            dotPaint.setColor(withAlpha(col, haloA));
+            canvas.drawCircle(xs[i], ys[i], rad * haloK, dotPaint);
+            dotPaint.setColor(withAlpha(col, dotA));
             canvas.drawCircle(xs[i], ys[i], rad, dotPaint);
         }
-        dotPaint.setColor(withAlpha(0xFFFFFFFF, 0.6f + beat * 0.35f));
-        canvas.drawCircle(cx, cy, Math.max(dp(1.2f), R * 0.035f), dotPaint);
+        if (!dim || sharedOnce) {
+            dotPaint.setColor(withAlpha(0xFFFFFFFF, centerA));
+            canvas.drawCircle(cx, cy, Math.max(dp(1.2f), R * 0.035f), dotPaint);
+        }
     }
 
     // ------------------------------------------------------------ 6. 极坐标圆盘
 
     private void drawDisc(Canvas canvas, float l, float t, float r, float b,
                           float tSec, float bass, float beat) {
+        // 起拍检测放在最外层（叠加模式下这里只走一次），新光环不打断旧的
+        if (drawCh == 0) {
+            boolean onset = beat > 0.18f && beat > rippleLastBeat + 0.12f;
+            if (onset) {
+                rippleAt[rippleNext] = tSec;
+                rippleNext = (rippleNext + 1) % RIPPLES;
+            }
+            rippleLastBeat = beat;
+        }
         if (stereoMode == 3 && drawCh == 0) {
             int saved = drawCh;
             drawCh = 2;
@@ -1148,8 +1270,9 @@ public class VisualizerView extends View {
 
         for (int i = 0; i < n; i++) {
             double half = Math.PI / n * 0.78;
-            double ang = Math.PI * 2 * i / n - Math.PI / 2 + rot;
-            float v = specAtAng((float) i / n, ang);
+            double base = Math.PI * 2 * i / n - Math.PI / 2;
+            double ang = base + rot;
+            float v = specAtAngStatic((float) i / n, base);
             float r1 = innerR + R * (0.10f + v * 0.58f) + beat * dp(4);
             float cos = (float) Math.cos(ang);
             float sin = (float) Math.sin(ang);
@@ -1171,9 +1294,20 @@ public class VisualizerView extends View {
         strokePaint.setStyle(Paint.Style.FILL);
 
         float hubR = R * (0.22f + bass * 0.10f + beat * 0.06f);
-        fillPaint.setAlpha(255); fillPaint.setShader(new RadialGradient(cx, cy, Math.max(hubR, dp(1)),
-                withAlpha(col1, 0.80f), withAlpha(col0, 0.05f),
-                Shader.TileMode.CLAMP));
+        // 圆心光晕的渐变色只跟调色板有关，缓存成单位半径、每帧用 Matrix 缩放到 hubR，
+        // 数学上与每帧 new RadialGradient(cx,cy,hubR,col1 0.80,col0 0.05) 完全一致
+        if (hubGrad == null || hubGradC0 != col0 || hubGradC1 != col1) {
+            hubGrad = new RadialGradient(0, 0, 1,
+                    withAlpha(col1, 0.80f), withAlpha(col0, 0.05f), Shader.TileMode.CLAMP);
+            hubGradC0 = col0;
+            hubGradC1 = col1;
+        }
+        float hr = Math.max(hubR, dp(1));
+        shaderM.setScale(hr, hr);
+        shaderM.postTranslate(cx, cy);
+        hubGrad.setLocalMatrix(shaderM);
+        fillPaint.setAlpha(255);
+        fillPaint.setShader(hubGrad);
         canvas.drawCircle(cx, cy, hubR, fillPaint);
         fillPaint.setShader(null);
 
@@ -1182,12 +1316,24 @@ public class VisualizerView extends View {
         strokePaint.setColor(withAlpha(0xFFFFFFFF, 0.40f));
         canvas.drawCircle(cx, cy, hubR * 1.22f, strokePaint);
 
-        if (beat > 0.02f) {
-            strokePaint.setStrokeWidth(dp(1.5f));
-            strokePaint.setColor(withAlpha(col2, beat * 0.40f));
-            canvas.drawCircle(cx, cy, R * (0.35f + (1f - beat) * 0.60f), strokePaint);
+        // 扩散光环：多个独立生命周期，各自扩完再消失
+        // 只在最后一趟绘制，避免叠加模式（L+R）画两遍导致亮度翻倍
+        if (stereoMode != 3 || drawCh == 1) {
+            for (int i = 0; i < RIPPLES; i++) {
+                float at = rippleAt[i];
+                if (at < -90f) continue;
+                float age = tSec - at;
+                if (age < 0f || age > RIPPLE_SEC) continue;
+                float p = age / RIPPLE_SEC;
+                float rr = R * (0.32f + p * 0.66f);
+                float a = (1f - p) * (1f - p) * 0.42f;
+                strokePaint.setStyle(Paint.Style.STROKE);
+                strokePaint.setStrokeWidth(dp(1.8f) * (1f - p * 0.6f));
+                strokePaint.setColor(withAlpha(col2, a));
+                canvas.drawCircle(cx, cy, rr, strokePaint);
+            }
+            strokePaint.setStyle(Paint.Style.FILL);
         }
-        strokePaint.setStyle(Paint.Style.FILL);
     }
 
     // ------------------------------------------------------------ 工具
@@ -1229,25 +1375,106 @@ public class VisualizerView extends View {
         return Math.sin(ang) < 0f ? 1 : 2;
     }
 
-    private float specAtAng(float t, double ang) {
+    /**
+     * 声道按"不旋转的基准角"判断。
+     *
+     * 环形/圆盘/粒子这些样式整体会随时间旋转（ang 里带 rot）。
+     * 如果声道也按旋转后的角度判断，上下/左右分屏的分界线会跟着一起转，
+     * 于是"上半 L、下半 R"变成"转圈交替"，与设置里"上下/左右"的语义不符。
+     */
+    private float specAtAngStatic(float t, double baseAng) {
         if (stereoMode == 0) return sampleSpectrum(t);
-        return sampleSpectrumOf(chAt(ang) == 1 ? stViewL : stViewR, t);
+        return sampleSpectrumOf(chAt(baseAng) == 1 ? stViewL : stViewR, t);
     }
 
-    private float waveAtAng(float t, double ang) {
+    private float waveAtAngStatic(float t, double baseAng) {
         if (stereoMode == 0) return sampleWaveOf(smoothWave, t);
-        return sampleWaveOf(chAt(ang) == 1 ? stSmoothL : stSmoothR, t);
+        return sampleWaveOf(chAt(baseAng) == 1 ? stSmoothL : stSmoothR, t);
+    }
+
+    /**
+     * 重建柱状渐变 / 峰值光晕缓存。
+     *
+     * 颜色只跟 调色板、彩虹、双声道模式、当前声道 有关，跟每帧的柱高无关；
+     * 所以缓存成“单位高度（0→1）的渐变”，绘制时用 Matrix 缩放到实际高度，
+     * 结果与原来每帧 new 一个同参数 LinearGradient 完全一致。
+     */
+    private void ensureShaders() {
+        // 注意：签名里**不能**包含 drawCh。
+        // 叠加模式（stereoMode=3）下同一帧会先画偏移声道、再画正常声道，
+        // 如果把 drawCh 算进签名，两个声道会每帧互相把缓存打失效，
+        // 结果是每帧重建 2×48×3 个渐变——比不缓存还费。
+        int sig = col0 * 31 + col1 * 7 + col2 * 13 + (rainbow ? 1013 : 0)
+                + stereoMode * 17;
+        if (sig == shaderSig) return;
+        shaderSig = sig;
+        final int n = AudioEngine.BANDS;
+        for (int i = 0; i < n; i++) {
+            final float f = (float) i / (n - 1);
+            int c = colorAtRaw(f);
+            barCol[i] = c;
+            barShader[i] = new LinearGradient(0, 0, 0, 1,
+                    c, withAlpha(c, 0.12f), Shader.TileMode.CLAMP);
+            int dim = withAlpha(c, 0.55f);
+            barShaderDim[i] = new LinearGradient(0, 0, 0, 1,
+                    dim, withAlpha(dim, 0.12f), Shader.TileMode.CLAMP);
+            glowShader[i] = new RadialGradient(0, 0, 1,
+                    withAlpha(c, 0.45f), withAlpha(c, 0f), Shader.TileMode.CLAMP);
+
+            // 第二套：色相 +42°、饱和度 ×0.90（叠加模式里区分 L / R 用）
+            int c2 = shiftHue(c);
+            barCol2[i] = c2;
+            barShader2[i] = new LinearGradient(0, 0, 0, 1,
+                    c2, withAlpha(c2, 0.12f), Shader.TileMode.CLAMP);
+            int dim2 = withAlpha(c2, 0.55f);
+            barShaderDim2[i] = new LinearGradient(0, 0, 0, 1,
+                    dim2, withAlpha(dim2, 0.12f), Shader.TileMode.CLAMP);
+            glowShader2[i] = new RadialGradient(0, 0, 1,
+                    withAlpha(c2, 0.45f), withAlpha(c2, 0f), Shader.TileMode.CLAMP);
+        }
+    }
+
+    /** 叠加模式下第二路声道用的色相偏移色 */
+    private int shiftHue(int c) {
+        Color.colorToHSV(c, hsv);
+        hsv[0] = (hsv[0] + 42f) % 360f;
+        hsv[1] = Math.min(1f, hsv[1] * 0.90f);
+        return Color.HSVToColor(hsv);
+    }
+
+    /** 当前绘制用的是不是"第二套"（叠加模式的偏移声道） */
+    private boolean shiftedChannel() {
+        return stereoMode == 3 && drawCh == 2;
+    }
+
+    /** 第 i 根柱当前该用的颜色 */
+    private int barColorFor(int i) {
+        return shiftedChannel() ? barCol2[i] : barCol[i];
+    }
+
+    /** 取第 i 根柱的纵向渐变，并按柱高把单位渐变拉到 [bottom-bh, bottom] */
+    private Shader barShaderFor(int i, float bh, float bottom, boolean dim) {
+        boolean s2 = shiftedChannel();
+        Shader s = dim ? (s2 ? barShaderDim2[i] : barShaderDim[i])
+                : (s2 ? barShader2[i] : barShader[i]);
+        shaderM.setScale(1f, bh);
+        shaderM.postTranslate(0f, bottom - bh);
+        s.setLocalMatrix(shaderM);
+        return s;
+    }
+
+    /** 取峰值光晕，并按半径把单位光晕拉到 (cx, py) 处、半径 gr */
+    private Shader glowShaderFor(int i, float cx, float py, float gr) {
+        Shader s = shiftedChannel() ? glowShader2[i] : glowShader[i];
+        shaderM.setScale(gr, gr);
+        shaderM.postTranslate(cx, py);
+        s.setLocalMatrix(shaderM);
+        return s;
     }
 
     private int colorAt(float f) {
         int c = colorAtRaw(f);
-        if (stereoMode == 3 && drawCh == 2) {
-            Color.colorToHSV(c, hsv);
-            hsv[0] = (hsv[0] + 42f) % 360f;
-            hsv[1] = Math.min(1f, hsv[1] * 0.90f);
-            return Color.HSVToColor(hsv);
-        }
-        return c;
+        return shiftedChannel() ? shiftHue(c) : c;
     }
 
     private int colorAtRaw(float f) {

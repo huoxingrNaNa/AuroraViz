@@ -200,6 +200,12 @@ public final class TextCard {
         } else {
             title = "实时分析";
         }
+        // 通知监听没连上时，歌名根本读不到，卡片只能显示"实时分析"。
+        // 这两种状态原来长得一模一样，用户无从判断：是没在放音乐，还是读不到媒体信息。
+        final boolean mediaMissing = !mw.isReady();
+        if (mediaMissing) {
+            title = title + "（媒体信息未连接）";
+        }
         // 胶囊（收起态）显示短名，展开态显示完整名：
         //   contentTitle       = 完整歌名（展开卡 / 通知栏）
         //   shortCriticalText  = 中间省略后的短名（胶囊）
@@ -292,6 +298,17 @@ public final class TextCard {
             } catch (Throwable t) {
                 Log.i(TAG, "tc short err " + t);
             }
+        }
+
+        // 媒体信息没连上时，给一个一键重连（不必进设置、不必 adb）
+        if (mediaMissing) {
+            Intent reIntent = new Intent(ctx, OverlayService.class);
+            reIntent.setAction(OverlayService.ACTION_RECONNECT_MEDIA);
+            PendingIntent rePi = PendingIntent.getService(ctx, 2, reIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_launcher),
+                    "重连媒体信息", rePi).build());
         }
 
         // "关闭卡片"按钮：只撤掉这张卡片，监听继续运行

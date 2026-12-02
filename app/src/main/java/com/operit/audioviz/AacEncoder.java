@@ -111,24 +111,27 @@ public class AacEncoder {
 
     /** 发送 EOS 并排空剩余数据 */
     public void finish() {
-        if (codec == null || eosQueued) {
-            drain(true);
+        if (codec == null) {
             return;
         }
-        try {
-            int inIdx = codec.dequeueInputBuffer(20_000);
-            if (inIdx >= 0) {
-                long ptsUs = samplesFed * 1_000_000L / sampleRate;
-                codec.queueInputBuffer(inIdx, 0, 0, ptsUs,
-                        MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                eosQueued = true;
-            }
-        } catch (RuntimeException ignored) {
-        }
-        // 先把剩余的完整帧编完
+        // 顺序很重要：必须先把缓冲里剩余的完整帧全部编完，再送 EOS。
+        // MediaCodec 要求 EOS 是最后一个输入 buffer，先送 EOS 会让之后喂进去的帧被忽略，
+        // 录出来的音频末尾就会少一截。
         final int framePcm = FRAME_SAMPLES * trackChannels;
         while (pendLen >= framePcm) {
             if (!encodeFrame(framePcm)) break;
+        }
+        if (!eosQueued) {
+            try {
+                int inIdx = codec.dequeueInputBuffer(20_000);
+                if (inIdx >= 0) {
+                    long ptsUs = samplesFed * 1_000_000L / sampleRate;
+                    codec.queueInputBuffer(inIdx, 0, 0, ptsUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                    eosQueued = true;
+                }
+            } catch (RuntimeException ignored) {
+            }
         }
         drain(true);
     }

@@ -135,20 +135,31 @@ public class VideoRecorder {
         muxer = null;
 
         final Context app = ctx.getApplicationContext();
-        // 在主线程创建离屏 View（View 构造依赖 Looper 相关设施）
-        final VisualizerView view = new VisualizerView(app);
-        view.setDrawBackground(true);
-        view.setShowModeLabel(true);
-        view.setStyle(Style.byIndex(Prefs.style(app)));
-        view.setPalette(Palette.byIndex(Prefs.palette(app)));
-        view.setPeakMode(Prefs.peakGlow(app));
-        view.setIdleAnim(Prefs.idleAnim(app));
-        view.setSelfDrive(false);
-        view.setSmoothTau(smoothTau);
-        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
-        view.layout(0, 0, width, height);
-        final Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        // 整段都包在 try 里：这里任何一步抛异常（最典型是 createBitmap 的 OOM）如果漏出去，
+        // running 就永远停在 true，之后每次 start() 都被开头的 if (running) return 挡掉，
+        // 录制功能会一直失效到进程重启。
+        final Bitmap bmp;
+        final VisualizerView view;
+        try {
+            // 在主线程创建离屏 View（View 构造依赖 Looper 相关设施）
+            view = new VisualizerView(app);
+            view.setDrawBackground(true);
+            view.setShowModeLabel(true);
+            view.setStyle(Style.byIndex(Prefs.style(app)));
+            view.setPalette(Palette.byIndex(Prefs.palette(app)));
+            view.setPeakMode(Prefs.peakGlow(app));
+            view.setIdleAnim(Prefs.idleAnim(app));
+            view.setSelfDrive(false);
+            view.setSmoothTau(smoothTau);
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+            view.layout(0, 0, width, height);
+            bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            running = false;
+            if (cb != null) cb.onError("录制初始化失败：" + t.getClass().getSimpleName());
+            return;
+        }
         thread = new Thread(() -> record(app, cb, view, bmp, this.seconds), "AuroraRecorder");
         thread.setPriority(Thread.NORM_PRIORITY + 1);
         thread.start();

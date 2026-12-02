@@ -44,6 +44,8 @@ public class OverlayService extends Service {
     public static final String ACTION_TEMP_OVERLAY = "com.operit.audioviz.action.TEMP_OVERLAY";
     /** 悬浮窗被隐藏（但监听继续） */
     public static final String ACTION_OVERLAY_CHANGED = "com.operit.audioviz.action.OVERLAY_CHANGED";
+    /** 卡片上的「重连媒体信息」：强制重绑通知监听服务，不影响监听本身 */
+    public static final String ACTION_RECONNECT_MEDIA = "com.operit.audioviz.action.RECONNECT_MEDIA";
 
     public static final String EXTRA_SOURCE = "source";
     public static final String EXTRA_RESULT_CODE = "result_code";
@@ -79,8 +81,6 @@ public class OverlayService extends Service {
     private int startX, startY;
     private long lastTapAt = 0L;
     private boolean dragMoved = false;
-    private float pinchStartDist = 0f;
-    private int pinchStartW = 0, pinchStartH = 0;
     private final Runnable longPressHide = () -> {
         if (!dragMoved) hideOverlayKeepRunning();
     };
@@ -101,6 +101,16 @@ public class OverlayService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_RECONNECT_MEDIA.equals(intent.getAction())) {
+            // 卡片上的「重连媒体信息」：只重绑通知监听，不动采集和悬浮窗
+            if (!running) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            MediaWatcher.get().forceReconnect(this);
+            return START_NOT_STICKY;
+        }
+
         if (intent != null && ACTION_HIDE_CARD.equals(intent.getAction())) {
             // 只关掉状态栏卡片，监听继续跑
             Prefs.setLiveCard(this, false);
@@ -139,6 +149,21 @@ public class OverlayService extends Service {
             Prefs.setOverlayEnabled(this, wantOverlay);
             if (wantOverlay && overlayView != null && params != null) {
                 params.alpha = Prefs.alpha(this);
+                // 尺寸也在这里同步：否则拖“悬浮窗尺寸”滑块要重启才生效
+                float ratio = Prefs.size(this);
+                int ow = (int) (dp(300) * ratio);
+                int oh = (int) (dp(168) * ratio);
+                if (ow >= dp(80) && oh >= dp(45)) {
+                    int[] fit = fitToScreen(ow, oh);
+                    params.width = fit[0];
+                    params.height = fit[1];
+                    // 尺寸变了要把位置重新夹回屏幕内：否则放大后窗口会有一部分跑到屏幕外
+                    DisplayMetrics dm2 = getResources().getDisplayMetrics();
+                    params.x = Math.max(0, Math.min(params.x,
+                            Math.max(0, dm2.widthPixels - params.width)));
+                    params.y = Math.max(0, Math.min(params.y,
+                            Math.max(0, usableHeight() - params.height)));
+                }
                 if (viz != null) viz.setDrawBackground(!Prefs.bare(this));
                 try {
                     wm.updateViewLayout(overlayView, params);
@@ -154,11 +179,10 @@ public class OverlayService extends Service {
                     viz.setDrawBackground(!Prefs.bare(this));
                     viz.setPeakMode(Prefs.peakGlow(this));
                     viz.setIdleAnim(Prefs.idleAnim(this));
+                    viz.setIdleThrottle(Prefs.idleThrottle(this));
                     viz.setFreqAxis(Prefs.freqAxis(this));
                     viz.setShowModeLabel(Prefs.modeLabel(this));
                     viz.setStereo(curStereoMode());
-        viz.setSmoothTau(Prefs.vizSmoothTau(this));
-        viz.setRenderHz(Prefs.vizHzValue(Prefs.vizHz(this)));
                     viz.setSmoothTau(Prefs.vizSmoothTau(this));
                     viz.setRenderHz(Prefs.vizHzValue(Prefs.vizHz(this)));
                     // 设置变更时同步向系统申请刷新率
@@ -184,7 +208,8 @@ public class OverlayService extends Service {
             // 热切换：已在监听中，先释放旧的采集源（服务/通知/浮窗都保留）
             stopCaptureOnly();
         }
-        startForegroundCompat(source);
+        // 前台服务起不来（权限被撤等）时 fail() 内部已经收尾，直接返回，别继续往下启动采集
+        if (!startForegroundCompat(source)) return START_NOT_STICKY;
 
         boolean ok;
         if (source == Prefs.SOURCE_SYSTEM) {
@@ -202,8 +227,11 @@ public class OverlayService extends Service {
         boolean wantOverlay = intent == null
                 || intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, Prefs.overlayEnabled(this));
         Prefs.setOverlayEnabled(this, wantOverlay);
-        if (wantOverlay) {
-            showOverlay();
+        // 浮窗建不起来时 showOverlay() 内部已经 fail() -> shutdown()，
+        // 这里必须直接返回；否则下面又会把 running 置回 true，
+        // 界面显示"正在监听"而服务其实已经被自己停掉了。
+        if (wantOverlay && !showOverlay()) {
+            return START_NOT_STICKY;
         }
         TextCard.get().start(this);
         running = true;
@@ -217,7 +245,7 @@ public class OverlayService extends Service {
         if (params == null || overlayView == null) return;
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         int sw = dm.widthPixels;
-        int sh = dm.heightPixels;
+        int sh = usableHeight();
         int m = dp(24);
         int nx = params.x;
         int ny = params.y;
@@ -372,7 +400,7 @@ public class OverlayService extends Service {
 
     // ------------------------------------------------------------ 前台通知
 
-    private void startForegroundCompat(int source) {
+    private boolean startForegroundCompat(int source) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel("aurora_fg_card", "实时分析卡片",
@@ -408,29 +436,86 @@ public class OverlayService extends Service {
                 .addAction(new Notification.Action.Builder(null, "停止", stopPi).build());
 
         Notification n = b.build();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            int type = source == Prefs.SOURCE_SYSTEM
-                    ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    : ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-            startForeground(NOTIF_ID, n, type);
-        } else {
-            startForeground(NOTIF_ID, n);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                int type = source == Prefs.SOURCE_SYSTEM
+                        ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(NOTIF_ID, n, type);
+            } else {
+                startForeground(NOTIF_ID, n);
+            }
+        } catch (Throwable t) {
+            // 典型场景：Android 14+ 录音权限被中途撤销，
+            // 带 FOREGROUND_SERVICE_TYPE_MICROPHONE 启动前台服务会抛 SecurityException。
+            // 不接住就是整个进程崩溃，这里改成给用户一句提示并收尾。
+            android.util.Log.w("AuroraViz", "startForeground fail " + t);
+            fail("前台服务启动失败：" + t.getClass().getSimpleName()
+                    + "（请检查录音 / 通知权限是否被撤销）");
+            return false;
         }
+        return true;
     }
 
     // ------------------------------------------------------------ 悬浮窗
 
-    private void showOverlay() {
-        if (overlayView != null) return;
-        // 全屏预览期间不许被其他地方顺手弹回来
-        if (tempHidden) return;
+    /**
+     * 把想要的窗口尺寸压进屏幕内（保持宽高比）。
+     * 尺寸比例最大 2.40，按 300dp 基准算会超过屏宽，直接交给系统会有一部分落在屏幕外。
+     */
+    private int[] fitToScreen(int w, int h) {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int maxW = Math.max(dp(80), dm.widthPixels - dp(4));
+        int maxH = Math.max(dp(45), usableHeight() - dp(4));
+        if (w <= maxW && h <= maxH) return new int[]{w, h};
+        float s = Math.min(maxW / (float) w, maxH / (float) h);
+        int nw = Math.max(dp(80), (int) (w * s));
+        int nh = Math.max(dp(45), (int) (h * s));
+        return new int[]{nw, nh};
+    }
+
+    /** 底部导航条高度（手势条/三键），拿不到就按 0 处理 */
+    private int navBarHeightPx() {
+        try {
+            int id = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (id != 0) {
+                int v = getResources().getDimensionPixelSize(id);
+                if (v > 0 && v < dp(200)) return v;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    /**
+     * 浮窗可用的屏幕高度。
+     * 原来直接用 dm.heightPixels，等于把底部导航条也算进去了：
+     * 浮窗拖到底时最后 154px 压在导航条下面，看起来就是"被切掉一块"。
+     */
+    private int usableHeight() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        return Math.max(dp(45), dm.heightPixels - navBarHeightPx());
+    }
+
+    /**
+     * 创建悬浮窗。
+     *
+     * @return true=窗口可用（已存在，或临时收起所以不该显示，都不算失败）；
+     *         false=创建失败，内部已调用 fail() 收尾
+     */
+    private boolean showOverlay() {
+        if (overlayView != null) return true;
+        // 全屏预览期间不许被其他地方顺手弹回来：这是"不该显示"，不是失败
+        if (tempHidden) return true;
 
         overlayView = new FrameLayout(this);
         viz = new VisualizerView(this);
+        viz.setDimParticles(true);   // 只有悬浮窗减亮；预览/全屏/导出保持原样
         viz.setDrawBackground(!Prefs.bare(this));
         viz.setShowModeLabel(Prefs.modeLabel(this));
         viz.setPeakMode(Prefs.peakGlow(this));
         viz.setIdleAnim(Prefs.idleAnim(this));
+        viz.setIdleThrottle(Prefs.idleThrottle(this));
         viz.setFreqAxis(Prefs.freqAxis(this));
         viz.setModeLabelAnchor(2);  // 浮窗：顶部居中
         viz.setLabelTopDp(11f);
@@ -463,6 +548,23 @@ public class OverlayService extends Service {
         float ratio = Prefs.size(this);
         int w = (int) (dp(300) * ratio);
         int h = (int) (dp(168) * ratio);
+        // 再兜一次底：宁可显示默认尺寸，也不要拿一个 0×0 的窗口
+        if (w < dp(80) || h < dp(45)) {
+            android.util.Log.w("AuroraViz", "overlay size too small, ratio=" + ratio
+                    + " -> fallback 1.0");
+            ratio = 1.0f;
+            w = dp(300);
+            h = dp(168);
+        }
+        int[] fit = fitToScreen(w, h);
+        if (fit[0] != w || fit[1] != h) {
+            // “大”档按 300dp*1.7333 算出来会超过屏宽，直接压到屏幕内
+            android.util.Log.i("AuroraViz", "overlay size clamped " + w + "x" + h
+                    + " -> " + fit[0] + "x" + fit[1]);
+        }
+        w = fit[0];
+        h = fit[1];
+        android.util.Log.i("AuroraViz", "overlay size ratio=" + ratio + " w=" + w + " h=" + h);
 
         int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -479,7 +581,7 @@ public class OverlayService extends Service {
         if (savedX != Integer.MIN_VALUE && savedY != Integer.MIN_VALUE) {
             // 恢复上次位置，并 clamp 在屏幕内
             params.x = Math.max(0, Math.min(savedX, Math.max(0, dm.widthPixels - w)));
-            params.y = Math.max(0, Math.min(savedY, Math.max(0, dm.heightPixels - h)));
+            params.y = Math.max(0, Math.min(savedY, Math.max(0, usableHeight() - h)));
         } else {
             params.x = Math.max(0, dm.widthPixels - w - dp(10));
             params.y = Math.max(dp(80), (int) (dm.heightPixels * 0.12f));
@@ -494,8 +596,11 @@ public class OverlayService extends Service {
             wm.addView(overlayView, params);
         } catch (Exception e) {
             overlayView = null;
+            viz = null;
             fail("悬浮窗添加失败，请确认已授予“显示在其他应用上层”权限");
+            return false;
         }
+        return true;
     }
 
     private boolean onOverlayTouch(View v, MotionEvent e) {
@@ -510,31 +615,12 @@ public class OverlayService extends Service {
                 main.postDelayed(longPressHide, 700);
                 return true;
             case MotionEvent.ACTION_POINTER_DOWN:
+                // 尺寸只在设置里调（滑块 + 小/中/大三档）。
+                // 悬浮窗上的双指缩放已经移除：两个入口写同一个值，捏合那条路还曾把 0 存进 Prefs，
+                // 导致窗口变成 0×0 永久隐身，得不偿失。
                 main.removeCallbacks(longPressHide);
-                if (e.getPointerCount() >= 2) {
-                    pinchStartDist = spacing(e);
-                    pinchStartW = params.width;
-                    pinchStartH = params.height;
-                }
                 return true;
             case MotionEvent.ACTION_MOVE: {
-                if (e.getPointerCount() >= 2) {
-                    // 双指缩放：直接改变悬浮窗尺寸
-                    float d = spacing(e);
-                    if (pinchStartDist > dp(12) && d > dp(12) && pinchStartW > 0) {
-                        dragMoved = true;
-                        float k = d / pinchStartDist;
-                        int nw = (int) Math.max(dp(160), Math.min(dp(660), pinchStartW * k));
-                        int nh = (int) Math.max(dp(90), nw * 0.56f);
-                        params.width = nw;
-                        params.height = nh;
-                        try {
-                            wm.updateViewLayout(overlayView, params);
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    return true;
-                }
                 float dx = e.getRawX() - downRawX;
                 float dy = e.getRawY() - downRawY;
                 if (Math.abs(dx) > dp(3) || Math.abs(dy) > dp(3)) {
@@ -550,9 +636,6 @@ public class OverlayService extends Service {
                 return true;
             }
             case MotionEvent.ACTION_POINTER_UP:
-                if (pinchStartW > 0) {
-                    Prefs.setSize(this, params.width / dp(300f));
-                }
                 return true;
             case MotionEvent.ACTION_UP: {
                 main.removeCallbacks(longPressHide);
@@ -581,13 +664,6 @@ public class OverlayService extends Service {
         }
     }
 
-    /** 两指间距，用于双指缩放 */
-    private float spacing(MotionEvent e) {
-        if (e.getPointerCount() < 2) return 0f;
-        float dx = e.getX(0) - e.getX(1);
-        float dy = e.getY(0) - e.getY(1);
-        return (float) Math.hypot(dx, dy);
-    }
     private void cycleStyle() {
         int next = (Prefs.style(this) + 1) % Style.count();
         Prefs.setStyle(this, next);

@@ -67,8 +67,17 @@ public final class ShizukuHelper {
         }
     }
 
-    /** 以 shell 身份执行命令，返回输出（失败返回 ERR: 开头的信息） */
+    /** shell 命令默认超时：命令卡住时不能把调用线程一直占着 */
+    private static final long SHELL_TIMEOUT_MS = 8000L;
+
+    /** 以 shell 身份执行命令，返回输出（失败/超时返回 ERR: 开头的信息） */
     public static String shell(String cmd) {
+        return shell(cmd, SHELL_TIMEOUT_MS);
+    }
+
+    /** 带超时的版本：超时后销毁进程，返回 "ERR:timeout" */
+    public static String shell(String cmd, long timeoutMs) {
+        Process p = null;
         try {
             if (newProcess == null) {
                 Method m = Shizuku.class.getDeclaredMethod(
@@ -77,17 +86,72 @@ public final class ShizukuHelper {
                 newProcess = m;
             }
             // exec 2>&1：把 stderr 也并进 stdout，否则命令失败时我们读不到原因
-            Process p = (Process) newProcess.invoke(null,
+            p = (Process) newProcess.invoke(null,
                     new String[]{"sh", "-c", "exec 2>&1; " + cmd}, null, null);
             if (p == null) return "ERR:null process";
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            final Process fp = p;
+            final StringBuffer sb = new StringBuffer();
+            // 输出必须有人读，否则管道写满后命令会自己卡住。放到独立线程里读。
+            Thread reader = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(fp.getInputStream()))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                } catch (Throwable ignored) {
+                }
+            }, "shizuku-shell-read");
+            reader.setDaemon(true);
+            reader.start();
+            // 注意：不能用 Process.waitFor(timeout, unit)。
+            // Shizuku 的远程进程在“还没退出”时，exitValue() 抛的是
+            // IllegalArgumentException("process hasn't exited")，
+            // 而 JDK/Android 的默认 waitFor(timeout) 只捕获
+            // IllegalThreadStateException，异常会直接冒出来——
+            // 结果是每条命令都被当成失败（重连通知监听就是这么失效的）。
+            // 自己轮询，两种异常都当作“还没退出”。
+            boolean done = false;
+            long deadline = System.currentTimeMillis() + Math.max(1000L, timeoutMs);
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    p.exitValue();
+                    done = true;
+                    break;
+                } catch (Throwable notYet) {
+                    // 还在跑
+                }
+                if (!reader.isAlive()) break;   // 输出流已关闭：进程基本结束了
+                try {
+                    Thread.sleep(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
-            p.waitFor();
+            if (!done) {
+                try {
+                    p.exitValue();
+                    done = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!done) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+                reader.join(300L);
+                String got = sb.toString().trim();
+                return got.isEmpty() ? "ERR:timeout" : got + "\nERR:timeout";
+            }
+            reader.join(300L);
             return sb.toString().trim();
         } catch (Throwable t) {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
             return "ERR:" + t;
         }
     }
