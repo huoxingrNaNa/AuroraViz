@@ -17,8 +17,8 @@ android {
         applicationId "com.operit.audioviz"
         minSdk 26
         targetSdk 36
-        versionCode 212
-        versionName "8.10"
+        versionCode 213
+        versionName "8.10.1"
     }
 
     signingConfigs {
