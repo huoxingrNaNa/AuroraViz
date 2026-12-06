@@ -69,7 +69,8 @@ public final class TextCard {
     };
 
     public void start(Context c) {
-        if (running) return;
+        if (running || c == null) return;
+        if (!Prefs.liveCard(c)) return;
         ctx = c.getApplicationContext();
         handler = new Handler(Looper.getMainLooper());
         try {
@@ -106,7 +107,8 @@ public final class TextCard {
 
     /** 立即用当前设置重建一次通知（不改 running，不影响监听） */
     public void refresh() {
-        if (ctx == null) return;
+        // 没在跑就不重建：否则停监听后改个设置又会把卡片挂回来
+        if (ctx == null || !running) return;
         try {
             post();
         } catch (Throwable t) {

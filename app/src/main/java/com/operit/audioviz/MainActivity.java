@@ -12,6 +12,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.database.ContentObserver;
 import android.graphics.LinearGradient;
 import android.graphics.Shader;
 import android.hardware.display.DisplayManager;
@@ -61,6 +62,7 @@ public class MainActivity extends Activity {
     private TextView mainHint;
     private TextView diag;
     private Switch swLiveCard;
+    private Switch swLiveIdle;
     private TextView tvLiveMode;
     private TextView tvLiveHint;
     private TextView tvNameStyle;
@@ -75,8 +77,10 @@ public class MainActivity extends Activity {
     private final AtomicBoolean granting = new AtomicBoolean(false);
     /** 监听服务连接晚于界面刷新时，延迟复检一次四格状态 */
     private final Runnable shizukuRecheck = this::updateShizukuUi;
-    /** 监听服务连接探测次数，避免一直空转 */
-    private int nlsProbe = 0;
+    /** 监听服务开始等待连接的时刻；0 表示当前不在等待 */
+    private long nlsWaitSince = 0L;
+    /** 监听 enabled_notification_listeners 变化：重绑窗口结束后立刻把 ✗ 纠正回来 */
+    private ContentObserver nlsSettingObserver;
     /** 走手动授权面板时置 true：避免从系统设置返回后误触发「开始监听」 */
     private boolean manualAuthFlow = false;
     /** 自检自己写进提示区的文案：用于「连上之后自动撤销」，不误删别的提示 */
@@ -355,15 +359,37 @@ public class MainActivity extends Activity {
                 Prefs.setLiveCard(MainActivity.this, checked);
                 try {
                     if (checked) {
-                        TextCard.get().start(MainActivity.this);
+                        // 没监听时是否允许卡片由「未监听时可以上岛」决定
+                        if (OverlayService.isRunning() || Prefs.liveWhenIdle(MainActivity.this)) {
+                            TextCard.get().start(MainActivity.this);
+                        }
                         // 第一次打开时讲清楚"卡片"和"上岛"的区别，之后靠常驻小字
                         if (!Prefs.liveTipShown(MainActivity.this)) {
                             Prefs.setLiveTipShown(MainActivity.this, true);
                             showLiveTip();
                         }
                     } else {
-                        // 只让通知退出胶囊，不停止任何监听
-                        TextCard.get().refresh();
+                        // 只让卡片退出，不停止任何监听
+                        TextCard.get().stop();
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+        // 单独开关：没监听时是否也保留上岛卡片（默认关）
+        swLiveIdle = findViewById(R.id.swLiveIdle);
+        if (swLiveIdle != null) {
+            swLiveIdle.setChecked(Prefs.liveWhenIdle(this));
+            swLiveIdle.setOnCheckedChangeListener((btn, checked) -> {
+                Prefs.setLiveWhenIdle(MainActivity.this, checked);
+                try {
+                    if (checked) {
+                        if (Prefs.liveCard(MainActivity.this)) {
+                            TextCard.get().start(MainActivity.this);
+                        }
+                    } else if (!OverlayService.isRunning()) {
+                        // 关掉时如果本来没在监听，立刻把卡片撤掉
+                        TextCard.get().stop();
                     }
                 } catch (Throwable ignored) {
                 }
@@ -401,8 +427,8 @@ public class MainActivity extends Activity {
                 }
             });
         }
-        // 开关打开时，进入应用即开始显示实时卡片
-        if (Prefs.liveCard(this)) {
+        // 未监听时也允许上岛：进应用就把卡片挂出来；否则等开始监听
+        if (Prefs.liveCard(this) && Prefs.liveWhenIdle(this)) {
             uiHandler.postDelayed(new Runnable() {
                 @Override public void run() {
                     try {
@@ -874,7 +900,19 @@ public class MainActivity extends Activity {
         applySelections();
         updateUi();
         updateShizukuUi();
-
+        // 系统设置里"通知使用权"被改（含强制重绑时的短暂清空/恢复）时立刻刷新
+        try {
+            nlsSettingObserver = new ContentObserver(uiHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    updateShizukuUi();
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.Secure.getUriFor("enabled_notification_listeners"),
+                    false, nlsSettingObserver);
+        } catch (Throwable ignored) {
+        }
         IntentFilter filter = new IntentFilter();
         filter.addAction(OverlayService.ACTION_STATE);
         filter.addAction(OverlayService.ACTION_OVERLAY_CHANGED);
@@ -931,6 +969,13 @@ public class MainActivity extends Activity {
         try {
             unregisterReceiver(receiver);
         } catch (Exception ignored) {
+        }
+        try {
+            if (nlsSettingObserver != null) {
+                getContentResolver().unregisterContentObserver(nlsSettingObserver);
+                nlsSettingObserver = null;
+            }
+        } catch (Throwable ignored) {
         }
         ShizukuHelper.removePermissionListener(shizukuListener);
         uiHandler.removeCallbacks(diagTick);
@@ -1112,10 +1157,10 @@ public class MainActivity extends Activity {
         seekSize.setThumbTintList(ColorStateList.valueOf(sc1));
         seekSens.setProgressTintList(tint);
         seekSens.setThumbTintList(ColorStateList.valueOf(sc1));
-        // 10 个开关统一按状态着色：选中=主题色，未选中=灰（避免"关闭和开启同色"）
+        // 所有开关统一按状态着色：选中=主题色，未选中=灰（避免"关闭和开启同色"）
         ColorStateList thumbCl = stateTint(sc1, 0xFF6E7484);
         ColorStateList trackCl = stateTint(withAlpha(sc2, 0.55f), 0xFF3C414E);
-        Switch[] sws = new Switch[]{swLiveCard, swHideVideo, swBare, swAutoSens,
+        Switch[] sws = new Switch[]{swLiveCard, swLiveIdle, swHideVideo, swBare, swAutoSens,
                 swFreqAxis, swModeLabel, swOverlay, swIdle, swIdle30, swDiag, swStereoLog,
                 swStereo, swKeepOn, swFsBars, swFsLand};
         for (Switch swX : sws) {
@@ -1205,9 +1250,20 @@ public class MainActivity extends Activity {
     private String authMarks() {
         boolean nlsOk = ShizukuHelper.hasNotificationListener(this);
         boolean nlsAlive = MediaWatcherService.isConnected();
-        String nlsMark = nlsOk
-                ? (nlsAlive ? "✓" : (nlsProbe < 5 ? "连接中…" : "未连上"))
-                : "✗";
+        boolean rebinding = MediaWatcher.get().isRebinding();
+        String nlsMark;
+        if (nlsAlive) {
+            nlsMark = "✓";
+        } else if (rebinding) {
+            // 强制重绑的 1 秒里系统设置会被清空，这是预期状态，不能报成 ✗
+            nlsMark = "重连中…";
+        } else if (!nlsOk) {
+            nlsMark = "✗";
+        } else {
+            long waited = nlsWaitSince == 0L ? 0L
+                    : android.os.SystemClock.uptimeMillis() - nlsWaitSince;
+            nlsMark = waited < 8000L ? "连接中…" : "未连上";
+        }
         return "悬浮窗 " + (overlayGranted() ? "✓" : "✗")
                 + " · 录音 " + (recordGranted() ? "✓" : "✗")
                 + " · 通知 " + (notifGranted() ? "✓" : "✗")
@@ -1222,8 +1278,15 @@ public class MainActivity extends Activity {
         boolean notifOk = notifGranted();
         boolean nlsOk = ShizukuHelper.hasNotificationListener(this);
         boolean nlsAlive = MediaWatcherService.isConnected();
+        boolean rebinding = MediaWatcher.get().isRebinding();
         boolean allOk = overlayOk && recordOk && notifOk && nlsOk && nlsAlive;
-        if (nlsAlive || !nlsOk) nlsProbe = 0;
+        // 重绑期间设置会短暂为空，此时仍在"等待连接"而不是"未授权"
+        boolean waitingNls = !nlsAlive && (nlsOk || rebinding);
+        if (!waitingNls) {
+            nlsWaitSince = 0L;
+        } else if (nlsWaitSince == 0L) {
+            nlsWaitSince = android.os.SystemClock.uptimeMillis();
+        }
         Log.i(TAG, "auth " + authMarks());
 
         if (!avail) {
@@ -1245,11 +1308,15 @@ public class MainActivity extends Activity {
         btnAuth.setEnabled(!granting.get());
         btnAuth.setAlpha(granting.get() ? 0.5f : 1f);
         btnAuth.invalidate();
-        // 刚启动/刚重绑时服务可能晚几百毫秒才连上，短时间内自动复检几次
-        if (nlsOk && !nlsAlive && nlsProbe < 5) {
-            nlsProbe++;
+        // 等待连接期间持续复检（按真实时间算，最多 30 秒），不再用"刷新次数"计数
+        if (waitingNls) {
+            long waited = android.os.SystemClock.uptimeMillis() - nlsWaitSince;
+            if (waited < 30000L) {
+                uiHandler.removeCallbacks(shizukuRecheck);
+                uiHandler.postDelayed(shizukuRecheck, waited < 8000L ? 800L : 2000L);
+            }
+        } else {
             uiHandler.removeCallbacks(shizukuRecheck);
-            uiHandler.postDelayed(shizukuRecheck, 2000);
         }
     }
 
@@ -1415,7 +1482,8 @@ public class MainActivity extends Activity {
     private void showManualAuthDialog() {
         new AuthDialog(this, Palette.byIndex(paletteIdx),
                 overlayGranted(), recordGranted(), notifGranted(),
-                ShizukuHelper.hasNotificationListener(this),
+                ShizukuHelper.hasNotificationListener(this)
+                        || MediaWatcher.get().isRebinding(),
                 MediaWatcherService.isConnected(),
                 new AuthDialog.Callbacks() {
                     @Override
@@ -1607,6 +1675,8 @@ public class MainActivity extends Activity {
 
     private String liveCardDiag() {
         if (!Prefs.liveCard(this)) return "";
+        // 没监听且不允许未监听上岛时没有卡片，也就不做上岛自检
+        if (!OverlayService.isRunning() && !Prefs.liveWhenIdle(this)) return "";
         // 先看最硬的证据：监听服务真的连上了，就说明授权一定是通的
         //（避免读到 Settings 的旧缓存，误报"未开启"）
         if (!MediaWatcher.listenerConnected()) {

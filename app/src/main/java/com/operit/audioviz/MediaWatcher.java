@@ -59,6 +59,12 @@ public final class MediaWatcher {
     private Handler scanHandler;
     /** 通知监听是否已连上系统（由 attach/detach 维护） */
     private volatile boolean connected;
+    /**
+     * 正在用 Shizuku 强制解绑 / 重绑。
+     * 这段时间系统设置里会短暂没有本应用，读出来是空值；界面必须显示"重连中…"，
+     * 不能把这段正常窗口误报成"✗ 未授权"。
+     */
+    private volatile boolean rebinding;
     private boolean polling;
 
     private volatile String pkg = "";
@@ -152,6 +158,7 @@ public final class MediaWatcher {
     public void attach(NotificationListenerService svc) {
         connected = true;
         rebindTries = 0;
+        rebinding = false;
         if (polling) return;
         nls = svc;
         ctx = svc.getApplicationContext();
@@ -207,6 +214,11 @@ public final class MediaWatcher {
         return msm != null;
     }
 
+    /** 是否正在强制解绑/重绑通知使用权（此期间系统设置里查不到本应用是正常的） */
+    public boolean isRebinding() {
+        return rebinding;
+    }
+
     private long lastRebind;
     /** 连续失败的软重绑次数，超过阈值后升级为 Shizuku 强制解绑重绑 */
     private int rebindTries;
@@ -229,16 +241,26 @@ public final class MediaWatcher {
         if (rebindTries > 1 && ShizukuHelper.hasPermission()) {
             Log.i(TAG, "mw force rebind try=" + rebindTries);
             DiagLog.add("mw force rebind try=" + rebindTries);
+            rebinding = true;
             new Thread(() -> {
-                String out = ShizukuHelper.shell(
-                        "cmd notification disallow_listener " + comp
-                                + "; sleep 1; cmd notification allow_listener " + comp);
-                String oneLine = out == null ? "" : out.replace('\n', ' ').trim();
-                Log.i(TAG, "mw force rebind out=" + oneLine);
-                // 命令返回体也记进诊断日志：卡片显示"未连接"时，用户导出日志就能看出
-                // 是 Shizuku 没权限、还是系统直接拒绝，不用再靠 adb。
-                DiagLog.add("mw rebind out="
-                        + (oneLine.length() > 160 ? oneLine.substring(0, 160) : oneLine));
+                try {
+                    String out = ShizukuHelper.shell(
+                            "cmd notification disallow_listener " + comp
+                                    + "; sleep 1; cmd notification allow_listener " + comp);
+                    String oneLine = out == null ? "" : out.replace('\n', ' ').trim();
+                    Log.i(TAG, "mw force rebind out=" + oneLine);
+                    // 命令返回体也记进诊断日志：卡片显示"未连接"时，用户导出日志就能看出
+                    // 是 Shizuku 没权限、还是系统直接拒绝，不用再靠 adb。
+                    DiagLog.add("mw rebind out="
+                            + (oneLine.length() > 160 ? oneLine.substring(0, 160) : oneLine));
+                } finally {
+                    // allow_listener 写回系统设置有一小段延迟，晚一点再撤销"重连中"
+                    try {
+                        Thread.sleep(1200L);
+                    } catch (InterruptedException ignored) {
+                    }
+                    rebinding = false;
+                }
             }, "mw-rebind").start();
             // 强制重绑本身要 1 秒 + 系统重连要几秒，放宽到 20 秒再试下一轮
             lastRebind = now + 12000L;

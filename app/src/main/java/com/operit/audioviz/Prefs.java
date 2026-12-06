@@ -40,6 +40,8 @@ public final class Prefs {
     private static final String K_POSY = "overlay_y";
     /** 状态栏实时卡片（岛）总开关 */
     private static final String K_LIVE_CARD = "live_card";
+    /** 未监听时是否也保留上岛卡片（默认关：只在监听期间显示） */
+    private static final String K_LIVE_IDLE = "live_when_idle";
     /** 状态栏胶囊显示内容的模式 0=BPM 1=音名 2=dB 3=歌名 */
     private static final String K_LIVE_MODE = "live_mode";
     /** 胶囊里的歌名：false=简略（中间省略） true=详细（完整，由系统截尾） */
@@ -353,6 +355,15 @@ public final class Prefs {
 
     public static void setLiveCard(Context c, boolean v) {
         sp(c).edit().putBoolean(K_LIVE_CARD, v).apply();
+    }
+
+    /** 未监听时也允许上岛（默认关，只在监听期间显示） */
+    public static boolean liveWhenIdle(Context c) {
+        return sp(c).getBoolean(K_LIVE_IDLE, false);
+    }
+
+    public static void setLiveWhenIdle(Context c, boolean v) {
+        sp(c).edit().putBoolean(K_LIVE_IDLE, v).apply();
     }
 
     /** 是否已经讲过"上岛需要什么条件"（只讲一次，避免每次打开都弹） */

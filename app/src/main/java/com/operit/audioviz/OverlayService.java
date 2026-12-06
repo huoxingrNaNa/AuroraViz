@@ -233,8 +233,10 @@ public class OverlayService extends Service {
         if (wantOverlay && !showOverlay()) {
             return START_NOT_STICKY;
         }
-        TextCard.get().start(this);
         running = true;
+        if (Prefs.liveCard(this)) {
+            TextCard.get().start(this);
+        }
         broadcastState();
         return START_NOT_STICKY;
     }
@@ -712,7 +714,9 @@ public class OverlayService extends Service {
             overlayView = null;
         }
         viz = null;
-        TextCard.get().stop();
+        if (!Prefs.liveWhenIdle(this)) {
+            TextCard.get().stop();
+        }
         tempHidden = false;
         running = false;
         broadcastState();
@@ -731,7 +735,9 @@ public class OverlayService extends Service {
             }
             overlayView = null;
         }
-        TextCard.get().stop();
+        if (!Prefs.liveWhenIdle(this)) {
+            TextCard.get().stop();
+        }
         running = false;
         super.onDestroy();
     }
