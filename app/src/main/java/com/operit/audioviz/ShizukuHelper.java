@@ -178,16 +178,25 @@ public final class ShizukuHelper {
 
     /** 一键授权：悬浮窗 + 录音 + 通知 + 通知使用权（上岛依赖） */
     public static String grantAll(Context ctx) {
+        return grantAll(ctx, true);
+    }
+    /**
+     * @param rebindNls 是否强制解绑再绑定通知使用权。
+     *                  已确认监听服务连上时传 false，避免状态栏胶囊被无谓地闪断。
+     */
+    public static String grantAll(Context ctx, boolean rebindNls) {
         String pkg = ctx.getPackageName();
         StringBuilder log = new StringBuilder();
         log.append(shell("appops set " + pkg + " SYSTEM_ALERT_WINDOW allow")).append('\n');
         log.append(shell("pm grant " + pkg + " android.permission.RECORD_AUDIO")).append('\n');
         log.append(shell("pm grant " + pkg + " android.permission.POST_NOTIFICATIONS")).append('\n');
-        // 通知使用权：先解绑再绑定。这样同时修掉"设置里显示已授权、
-        // 但监听服务实际没连上"的僵尸绑定状态
+        // 通知使用权：仅当需要修复“设置里显示已授权、但监听服务实际没连上”的
+        // 僵尸绑定时才解绑重绑；正常情况直接跳过，避免打断已连上的监听。
         String c = nlsComponent(ctx);
-        log.append(shell("cmd notification disallow_listener " + c
-                + "; sleep 1; cmd notification allow_listener " + c)).append('\n');
+        if (rebindNls) {
+            log.append(shell("cmd notification disallow_listener " + c
+                    + "; sleep 1; cmd notification allow_listener " + c)).append('\n');
+        }
         // 命令返回不代表真的写进去了，回查系统设置确认（最多等 5 秒）
         String chk = shell("ok=0; for i in 1 2 3 4 5; do "
                 + "if settings get secure enabled_notification_listeners | grep -q '" + c + "'; "

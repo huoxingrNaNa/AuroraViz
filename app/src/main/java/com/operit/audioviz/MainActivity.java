@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -37,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import rikka.shizuku.Shizuku;
 
@@ -69,6 +71,14 @@ public class MainActivity extends Activity {
     private final Runnable sizeSync = this::syncOverlay;
     /** 延迟做一次"上岛自检"，等监听服务重连/系统状态落定后再判断 */
     private final Runnable liveCardCheck = this::checkLiveCardDiag;
+    /** 一键授权防重入：连点时只跑一套命令，避免并发解绑通知使用权 */
+    private final AtomicBoolean granting = new AtomicBoolean(false);
+    /** 监听服务连接晚于界面刷新时，延迟复检一次四格状态 */
+    private final Runnable shizukuRecheck = this::updateShizukuUi;
+    /** 监听服务连接探测次数，避免一直空转 */
+    private int nlsProbe = 0;
+    /** 走手动授权面板时置 true：避免从系统设置返回后误触发「开始监听」 */
+    private boolean manualAuthFlow = false;
     /** 自检自己写进提示区的文案：用于「连上之后自动撤销」，不误删别的提示 */
     private String liveCardAutoMsg = "";
     /** 自检剩余复检次数（连不上时每 5 秒复查一次，最多 6 次） */
@@ -277,9 +287,10 @@ public class MainActivity extends Activity {
             (requestCode, grantResult) -> {
                 if (requestCode == REQ_SHIZUKU) {
                     if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                        runGrants();
+                        runGrants(true);
                     } else {
-                        showMessage("Shizuku 授权被拒绝");
+                        showMessage("Shizuku 授权被拒绝，可改用手动开启");
+                        showManualAuthDialog();
                     }
                     updateShizukuUi();
                 }
@@ -304,6 +315,9 @@ public class MainActivity extends Activity {
                 paletteIdx = Prefs.palette(MainActivity.this);
                 applySelections();
                 updateUi();
+            } else if (MediaWatcherService.ACTION_NLS_STATE.equals(action)) {
+                // 监听服务连上/断开时立刻刷新四项状态，不等下一次轮询
+                updateShizukuUi();
             }
         }
     };
@@ -840,6 +854,16 @@ public class MainActivity extends Activity {
         });
 
         btnAuth.setOnClickListener(v -> onAuthClick());
+        btnAuth.setOnLongClickListener(v -> {
+            if (granting.get()) return true;
+            if (overlayGranted() && recordGranted()
+                    && notifGranted() && nlsHealthy()) {
+                showMessage("四项权限已就绪，无需手动授权");
+            } else {
+                showManualAuthDialog();
+            }
+            return true;
+        });
         btnRecord.setLabel("导出可视化视频…");
         btnRecord.setOnClickListener(v -> onRecordClick());
         btnToggle.setOnClickListener(v -> onToggle());
@@ -855,6 +879,7 @@ public class MainActivity extends Activity {
         filter.addAction(OverlayService.ACTION_STATE);
         filter.addAction(OverlayService.ACTION_OVERLAY_CHANGED);
         filter.addAction(OverlayService.ACTION_ERROR);
+        filter.addAction(MediaWatcherService.ACTION_NLS_STATE);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -927,6 +952,8 @@ public class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         // 下拉通知栏、切回来时系统会把栏放出来，这里补一次隐藏
         if (hasFocus && fsActive) applyImmersive(Prefs.fsHideBars(this));
+        // 系统权限弹框 / 设置页关闭后立刻重读，避免状态慢一拍
+        if (hasFocus && btnAuth != null) updateShizukuUi();
     }
 
     @Override
@@ -1153,27 +1180,77 @@ public class MainActivity extends Activity {
         if (message != null && Prefs.liveCard(this)) checkLiveCardDiag();
     }
 
+    private boolean overlayGranted() {
+        return Settings.canDrawOverlays(this);
+    }
+
+    private boolean recordGranted() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean notifGranted() {
+        return Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** 通知使用权可用：系统设置里有本应用，且监听服务真的连上了（排除僵尸绑定） */
+    private boolean nlsHealthy() {
+        return ShizukuHelper.hasNotificationListener(this)
+                && MediaWatcherService.isConnected();
+    }
+
+    /** 四项权限的紧凑状态串，授权区与手动面板共用 */
+    private String authMarks() {
+        boolean nlsOk = ShizukuHelper.hasNotificationListener(this);
+        boolean nlsAlive = MediaWatcherService.isConnected();
+        String nlsMark = nlsOk
+                ? (nlsAlive ? "✓" : (nlsProbe < 5 ? "连接中…" : "未连上"))
+                : "✗";
+        return "悬浮窗 " + (overlayGranted() ? "✓" : "✗")
+                + " · 录音 " + (recordGranted() ? "✓" : "✗")
+                + " · 通知 " + (notifGranted() ? "✓" : "✗")
+                + " · 通知使用权 " + nlsMark;
+    }
+
     private void updateShizukuUi() {
         boolean avail = ShizukuHelper.isAvailable();
         boolean granted = ShizukuHelper.hasPermission();
+        boolean overlayOk = overlayGranted();
+        boolean recordOk = recordGranted();
+        boolean notifOk = notifGranted();
+        boolean nlsOk = ShizukuHelper.hasNotificationListener(this);
+        boolean nlsAlive = MediaWatcherService.isConnected();
+        boolean allOk = overlayOk && recordOk && notifOk && nlsOk && nlsAlive;
+        if (nlsAlive || !nlsOk) nlsProbe = 0;
+        Log.i(TAG, "auth " + authMarks());
 
         if (!avail) {
-            statusShizuku.setText("SHIZUKU 未连接");
-            statusShizuku.setTextColor(0xFF8A93B2);
-            btnAuth.setLabel("如何授权");
-            shizukuHint.setText("Shizuku 未运行：请先启动 Shizuku 服务");
+            statusShizuku.setText(allOk ? "手动模式" : "未检测到 SHIZUKU");
+            statusShizuku.setTextColor(allOk ? 0xFF8CF7E4 : 0xFF8A93B2);
+            btnAuth.setLabel(allOk ? "权限已就绪" : "手动授权");
+            shizukuHint.setText("未装 Shizuku，可手动开启：" + authMarks());
         } else if (!granted) {
             statusShizuku.setText("SHIZUKU 待授权");
             statusShizuku.setTextColor(0xFFFFD166);
             btnAuth.setLabel("请求授权");
-            shizukuHint.setText("已连接 Shizuku，需授权后才能自动开权限");
+            shizukuHint.setText("已连接 Shizuku，需授权后才能自动开权限；长按可手动开启");
         } else {
-            statusShizuku.setText("SHIZUKU 就绪");
-            statusShizuku.setTextColor(0xFF8CF7E4);
-            btnAuth.setLabel("一键授权");
-            shizukuHint.setText("自动开启悬浮窗 / 录音 / 通知 / 通知使用权");
+            statusShizuku.setText(allOk ? "SHIZUKU 就绪" : "SHIZUKU 已连接");
+            statusShizuku.setTextColor(allOk ? 0xFF8CF7E4 : 0xFFFFD166);
+            btnAuth.setLabel(allOk ? "权限已就绪" : "一键授权");
+            shizukuHint.setText(authMarks());
         }
+        btnAuth.setEnabled(!granting.get());
+        btnAuth.setAlpha(granting.get() ? 0.5f : 1f);
         btnAuth.invalidate();
+        // 刚启动/刚重绑时服务可能晚几百毫秒才连上，短时间内自动复检几次
+        if (nlsOk && !nlsAlive && nlsProbe < 5) {
+            nlsProbe++;
+            uiHandler.removeCallbacks(shizukuRecheck);
+            uiHandler.postDelayed(shizukuRecheck, 2000);
+        }
     }
 
     private void applyDiagVisibility() {
@@ -1334,29 +1411,127 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 手动授权面板：没有 Shizuku、或 Shizuku 被拒绝时的逐项入口 */
+    private void showManualAuthDialog() {
+        new AuthDialog(this, Palette.byIndex(paletteIdx),
+                overlayGranted(), recordGranted(), notifGranted(),
+                ShizukuHelper.hasNotificationListener(this),
+                MediaWatcherService.isConnected(),
+                new AuthDialog.Callbacks() {
+                    @Override
+                    public void onOverlay() {
+                        openOverlaySettings();
+                    }
+
+                    @Override
+                    public void onMic() {
+                        requestMicManually();
+                    }
+
+                    @Override
+                    public void onNotif() {
+                        requestNotifManually();
+                    }
+
+                    @Override
+                    public void onNls() {
+                        openNotificationListenerSettings();
+                    }
+
+                    @Override
+                    public void onRefresh() {
+                        updateShizukuUi();
+                        showManualAuthDialog();
+                    }
+                }).show();
+    }
+
+    private void openOverlaySettings() {
+        manualAuthFlow = true;
+        try {
+            startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())), REQ_OVERLAY);
+        } catch (Throwable t) {
+            manualAuthFlow = false;
+            showMessage("请到 系统设置 › 应用 › 显示在其他应用上层 手动开启");
+        }
+    }
+
+    private void requestMicManually() {
+        manualAuthFlow = true;
+        pendingStart = false;
+        switchInPlace = false;
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+    }
+
+    private void requestNotifManually() {
+        if (Build.VERSION.SDK_INT < 33) {
+            showMessage("当前系统无需单独授予通知权限");
+            return;
+        }
+        manualAuthFlow = true;
+        pendingStart = false;
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+    }
+
+    private void openNotificationListenerSettings() {
+        try {
+            Intent i;
+            if (Build.VERSION.SDK_INT >= 30) {
+                i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS);
+                i.putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                        new ComponentName(this, MediaWatcherService.class));
+            } else {
+                i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            }
+            startActivity(i);
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            } catch (Throwable t2) {
+                showMessage("请到 系统设置 › 通知使用权 手动勾选本应用");
+            }
+        }
+    }
+
     private void onAuthClick() {
+        if (granting.get()) return;
+        boolean allOk = overlayGranted() && recordGranted()
+                && notifGranted() && nlsHealthy();
+        if (allOk) {
+            showMessage("悬浮窗、录音、通知、通知使用权都已就绪，无需重复授权");
+            updateShizukuUi();
+            return;
+        }
         if (!ShizukuHelper.isAvailable()) {
-            showMessage("未检测到 Shizuku。安装并启动 Shizuku 后即可一键授权；"
-                    + "也可手动开启悬浮窗权限，或用 adb：adb shell appops set "
-                    + getPackageName() + " SYSTEM_ALERT_WINDOW allow");
+            showManualAuthDialog();
             return;
         }
         if (!ShizukuHelper.hasPermission()) {
             ShizukuHelper.requestPermission(REQ_SHIZUKU);
             return;
         }
-        runGrants();
+        // 只有通知使用权本身缺失或不健康时才解绑重绑，避免无谓地打断已连上的监听
+        runGrants(!nlsHealthy());
     }
 
-    private void runGrants() {
+    private void runGrants(boolean rebindNls) {
+        if (!granting.compareAndSet(false, true)) return;
+        btnAuth.setEnabled(false);
+        btnAuth.setAlpha(0.5f);
         Toast.makeText(this, "正在通过 Shizuku 授权…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            String log = ShizukuHelper.grantAll(this);
+            String log = ShizukuHelper.grantAll(this, rebindNls);
             runOnUiThread(() -> {
-                boolean overlayOk = Settings.canDrawOverlays(this);
+                granting.set(false);
+                btnAuth.setEnabled(true);
+                btnAuth.setAlpha(1f);
                 String tip;
-                if (!overlayOk) {
+                if (!overlayGranted()) {
                     tip = "已执行授权命令，若悬浮窗仍不可用请手动开启";
+                } else if (!recordGranted() || !notifGranted()) {
+                    tip = "悬浮窗已就绪，但录音 / 通知权限没开成 ——"
+                            + "请在系统设置 › 应用权限 里手动开启";
                 } else if (log.contains("NLS_FAIL")) {
                     tip = "悬浮窗 / 录音 / 通知已就绪，但通知使用权没开成 ——"
                             + "请在系统设置 › 通知使用权 里手动勾选本应用";
@@ -1371,6 +1546,7 @@ public class MainActivity extends Activity {
                 // 监听服务重新绑定需要几秒，延迟回查真实状态再说"是否就绪"
                 uiHandler.removeCallbacks(liveCardCheck);
                 uiHandler.postDelayed(liveCardCheck, 2500);
+                uiHandler.postDelayed(this::updateShizukuUi, 2500);
             });
         }, "shizuku-grant").start();
     }
@@ -1883,6 +2059,11 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_OVERLAY) {
+            if (manualAuthFlow) {
+                manualAuthFlow = false;
+                updateShizukuUi();
+                return;
+            }
             if (Settings.canDrawOverlays(this)) {
                 clearMessage();
                 onToggle();
@@ -1910,6 +2091,13 @@ public class MainActivity extends Activity {
         boolean granted = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (requestCode == REQ_MIC) {
+            if (manualAuthFlow) {
+                manualAuthFlow = false;
+                if (!granted) showMessage("未授予录音权限，麦克风模式将无法采集");
+                updateShizukuUi();
+                return;
+            }
+            updateShizukuUi();
             if (granted && (pendingStart || switchInPlace)) {
                 pendingStart = false;
                 switchInPlace = false;
@@ -1919,6 +2107,12 @@ public class MainActivity extends Activity {
                 showMessage("需要录音权限才能采集麦克风音频");
             }
         } else if (requestCode == REQ_NOTIF) {
+            if (manualAuthFlow) {
+                manualAuthFlow = false;
+                updateShizukuUi();
+                return;
+            }
+            updateShizukuUi();
             if (pendingStart) {
                 pendingStart = false;
                 continueStart();
