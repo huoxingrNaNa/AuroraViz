@@ -3,7 +3,7 @@
 [简体中文](README.md) | [English](README.en.md)
 
 Android 音频可视化应用：**悬浮窗 + 应用内双通道显示**，纯 Java 原生 Canvas 绘制，无第三方图形库。
-> 版本：v8.10.8 (versionCode 222) · minSdk 26 / targetSdk 36 · 单 APK 约 162 KB
+> 版本：v8.10.13 (versionCode 229) · minSdk 26 / targetSdk 36 · 单 APK 约 163 KB
 
 <img src="docs/screenshot.jpg" width="340" alt="截图">
 

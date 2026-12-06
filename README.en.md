@@ -4,7 +4,7 @@
 
 A native Android audio visualizer with **two render targets**: a floating overlay on top of other apps, and an in-app preview. Pure Java, drawn with Canvas — no third-party graphics engine, no network permission, no ads or analytics.
 
-**Latest:** v8.10.8 (versionCode 222) · Android 8.0+ · ~162 KB · MIT
+**Latest:** v8.10.13 (versionCode 229) · Android 8.0+ · ~163 KB · MIT
 
 [Download the latest APK](https://github.com/huoxingrNaNa/AuroraViz/releases/latest) · [Report an issue](https://github.com/huoxingrNaNa/AuroraViz/issues)
 
