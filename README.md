@@ -2,6 +2,10 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
+[![release](https://img.shields.io/github/v/release/huoxingrNaNa/AuroraViz?label=release&color=orange)](https://github.com/huoxingrNaNa/AuroraViz/releases/latest)
+[![docs](https://img.shields.io/badge/docs-GitHub%20Pages-2ea44f)](https://huoxingrnana.github.io/AuroraViz/)
+[![license](https://img.shields.io/github/license/huoxingrNaNa/AuroraViz?label=license&color=orange)](https://github.com/huoxingrNaNa/AuroraViz/blob/main/LICENSE)
+
 Android 音频可视化应用：**悬浮窗 + 应用内双通道显示**，纯 Java 原生 Canvas 绘制，无第三方图形库。
 > 版本：v8.10.13 (versionCode 229) · minSdk 26 / targetSdk 36 · 单 APK 约 163 KB
 

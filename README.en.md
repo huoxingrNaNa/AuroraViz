@@ -2,6 +2,10 @@
 
 [简体中文](README.md) | English
 
+[![release](https://img.shields.io/github/v/release/huoxingrNaNa/AuroraViz?label=release&color=orange)](https://github.com/huoxingrNaNa/AuroraViz/releases/latest)
+[![docs](https://img.shields.io/badge/docs-GitHub%20Pages-2ea44f)](https://huoxingrnana.github.io/AuroraViz/)
+[![license](https://img.shields.io/github/license/huoxingrNaNa/AuroraViz?label=license&color=orange)](https://github.com/huoxingrNaNa/AuroraViz/blob/main/LICENSE)
+
 A native Android audio visualizer with **two render targets**: a floating overlay on top of other apps, and an in-app preview. Pure Java, drawn with Canvas — no third-party graphics engine, no network permission, no ads or analytics.
 
 **Latest:** v8.10.13 (versionCode 229) · Android 8.0+ · ~163 KB · MIT
